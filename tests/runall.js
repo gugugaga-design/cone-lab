@@ -29,6 +29,10 @@ const SUITES = [
   ["tests/solidcap.js", "点选保留剩余块封盖（实体）"],
   ["tests/filletundo.js","圆角顶点/移动跟随/撤销"],
   ["tests/custommodel.js","自建模型：保存/放置/拖动"],
+  ["tests/parametric81.js","持久约束/尺寸事务/恢复"],
+  ["tests/transforms81.js","阵列镜像保形/槽孔吸附"],
+  ["tests/fillet81.js","圆角失败回滚/有效多选"],
+  ["tests/drill82.js", "打孔几何/点选打孔/动作捕捉"],
   ["tests/verify.js",   "独立 harness #1"],
   ["tests/test3/regions.js", "独立 harness #2"],
 ];
@@ -71,8 +75,15 @@ SUITES.forEach(function(s){
     if(String(e.message).indexOf("__EXIT__") >= 0){ ok = (captured.exitCode === 0); }
     else { ok = false; note = e.message.split("\n")[0].slice(0, 90); }
   }
+  if (Number(sandbox.process.exitCode || 0) !== 0) {
+    ok = false;
+    if (!note) note = "process.exitCode=" + sandbox.process.exitCode;
+  }
   const last = captured.lines.filter(function(l){ return l.trim(); }).slice(-2).join(" | ");
-  if(!ok) fail++;
+  if(!ok) {
+    fail++;
+    captured.lines.filter(function(l){ return /失败|AssertionError|Error:|FAIL/.test(l); }).forEach(function(l){ console.error(l); });
+  }
   console.log((ok ? "PASS  " : "FAIL  ") + s[0].padEnd(20) + s[1].padEnd(18) +
               "  " + (note || last).slice(0, 100));
 });

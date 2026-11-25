@@ -12073,6 +12073,11 @@ css.textContent = [
 /* v33.48 网格开关chip：草图内外都能随时开关（模型视图的选择会被记住） */
 ".cl-gridchip{position:absolute;left:10px;bottom:24px;z-index:7;height:23px;padding:0 9px;border-radius:12px;border:1px solid #dbe3ee;background:rgba(255,255,255,.94);color:#8fa0b6;font-size:10px;line-height:21px;box-shadow:0 2px 8px rgba(24,52,96,.10)}",
 ".cl-gridchip.on{background:#e6edff;border-color:#8fadf5;color:#2f5fe0;font-weight:600}",
+/* v33.82：动作捕捉开关 + 捕捉提示的绿色样式（与硬吸附的橙色区分） */
+".cl-inferchip{left:10px;bottom:52px}",
+".cl-inferchip.on{background:#e6f7ef;border-color:#5cbf95;color:#1c7a54;font-weight:600}",
+".cl-snap.inf i{border-color:#2f9e6b;background:#eafaf2}",
+".cl-snap.inf span{background:#e6f7ef;border-color:#5cbf95;color:#1c7a54}",
 /* v33.43 图形模式药丸：矩形/正方形/圆的画法切换（默认收起其它选项） */
 ".cl-tool{position:relative}.cl-tool .cl-fold{position:absolute;right:2px;bottom:2px;font-size:10px;line-height:12px;color:#526d9c}",
 ".cl-shape-mode{position:absolute;z-index:12;max-width:calc(100% - 12px);padding:6px;border:1px solid #d9e2ee;border-radius:12px;background:#fff;box-shadow:0 4px 16px #18346026}",
@@ -12127,6 +12132,7 @@ root.innerHTML = [
 '    <div id="clLabels"></div>',
 '    <div id="clBall" class="cl-ball"></div><div id="clCoord" class="cl-coord">U 0.00  V 0.00</div>',
 '    <button id="clGridChip" class="cl-gridchip">网格 开</button>',
+'    <button id="clInferChip" class="cl-gridchip cl-inferchip on">捕捉 开</button>',
 '    <div id="clSnap" class="cl-snap" hidden><i></i><span id="clSnapTxt"></span></div>',
 '    <div id="clShapeMode" class="cl-shape-mode" hidden><button id="clModeBtn"></button><div id="clModeMenu" hidden></div></div>',
 '    <div id="clToast" class="cl-toast"></div>',
@@ -12157,6 +12163,7 @@ var coordEl = $("clCoord");
 var S = {
   active: false, prevActive: false, tool: "select", sketchOn: true,
   planeId: "front", planes: [], entities: [], seq: 1,
+  constraints: [], constraintSeq: 1, constraintError: "",
   grid: true, dims: true, features: [], confirmStage: 0, rebuildTimer: 0,
   preview: null, drag: null, arcStep: 0, arcData: null, arcFree: null, splinePts: [],
   shapeMode: { rect: "center", square: "center", circle: "center", arc: "center" },
@@ -12175,9 +12182,13 @@ var S = {
   r3: null, scene3: null, cam3: null, ctrl3: null, raf3: 0,
   feature: { start: 0, end: 10, dir: 1, bool: "auto", axis: "u", angle: 360, radius: 2, partial: false },
   hole: { x: 0, y: 0, d: 6, depth: 12, type: "normal", cbD: 10, cbDepth: 4, csAngle: 90 },
+  /* v33.82：点选打孔（孔轴 = 拾取点法向，朝材料内）+ 绘图动作捕捉 */
+  drillCfg: { d: 6, depth: 0, through: true, type: "normal", cbD: 10, cbDepth: 4, csAngle: 90, x: 0, y: 0, dirSign: 0 },
+  drill: null, drillGroup: null, drillSpan: 0, drillSpanKey: "",
+  infer: true, inferGuide: null,
   newPlane: { type: "offset", ref: "front", angle: 45, dist: 10 },
   inspOpen: window.innerWidth >= 620,
-  grpOpen: { base: true, draw: true, array: true },
+  grpOpen: { base: true, draw: true, solid: true, array: true },
   secOpen: { planes: true, ents: true, feat: true, post: false, pattern: true },
   history: [], future: [], toastTimer: 0
 };
@@ -12348,11 +12359,17 @@ function facePlane(anim) {
       表现就是"点撤销不是回上一步，而是异常删掉一些东西（边、模型）"。
    现在统一成：改动**之前**捕获 captureState()，成功后再 pushState(它)；
    状态里带全 entities/features/planes/seq/solid，撤销/重做都走同一份。 */
+function flushRebuild() {
+  if (!S.rebuildTimer) return;
+  clearTimeout(S.rebuildTimer); S.rebuildTimer = 0; rebuildFeatures();
+}
 function captureState() {
+  flushRebuild();
   return {
     e: copyObj(S.entities), p: S.planeId,
     s: S.solid ? S.solid.clone() : null,
-    f: copyObj(S.features), pl: copyObj(S.planes), seq: S.seq
+    f: copyObj(S.features), pl: copyObj(S.planes), seq: S.seq,
+    c: copyObj(S.constraints), cs: S.constraintSeq
   };
 }
 function pushState(st) {
@@ -12363,6 +12380,9 @@ function pushState(st) {
 }
 function snapshot() { pushState(captureState()); }
 function restore(st) {
+  clearTimeout(S.rebuildTimer); S.rebuildTimer = 0;
+  S.constraints = copyObj(st.c || []); S.constraintSeq = st.cs || 1;
+  S.drag = null; S.constraintError = "";
   S.entities = copyObj(st.e); S.planeId = st.p; S.solid = st.s ? st.s.clone() : null;
   S.features = st.f ? copyObj(st.f) : [];
   if (st.pl && st.pl.length) S.planes = copyObj(st.pl);
@@ -12372,11 +12392,13 @@ function restore(st) {
   rebuild3D(); refreshAll();
 }
 function undo() {
+  flushRebuild();
   if (!S.history.length) { toast("没有可撤销的操作"); return; }
   S.future.push(captureState());
   restore(S.history.pop()); toast("已撤销");
 }
 function redo() {
+  flushRebuild();
   if (!S.future.length) { toast("没有可重做的操作"); return; }
   S.history.push(captureState());
   restore(S.future.pop()); toast("已重做");
@@ -12430,7 +12452,7 @@ function resample(e) {
     var half = d.len / 2, ar = d.r, ro2 = d.rot || 0, m = 16;
     for (i = 0; i <= m; i++) { a = -Math.PI / 2 + Math.PI * i / m; pts.push(rotPt(point(half + ar * Math.cos(a), ar * Math.sin(a)), point(0, 0), ro2)); }
     for (i = 0; i <= m; i++) { a = Math.PI / 2 + Math.PI * i / m; pts.push(rotPt(point(-half + ar * Math.cos(a), ar * Math.sin(a)), point(0, 0), ro2)); }
-    for (i = 0; i < pts.length; i++) { var q = rotPt(pts[i], point(0, 0), ro2); pts[i] = point(q.x + d.cx, q.y + d.cy); }
+    for (i = 0; i < pts.length; i++) { pts[i] = point(pts[i].x + d.cx, pts[i].y + d.cy); }
   } else if (e.kind === "polygon") {
     var np = Math.max(3, d.n | 0);
     for (i = 0; i < np; i++) { a = (d.rot || 0) - Math.PI / 2 + i * Math.PI * 2 / np; pts.push(point(d.cx + d.r * Math.cos(a), d.cy + d.r * Math.sin(a))); }
@@ -12537,11 +12559,16 @@ function dimFields(e) {
   return out;
 }
 function applyDim(e, key, val) {
-  var d = e.def;
+  if (!S.sketchOn || !isFinite(val) || val <= 0 || !e || key === "np" ||
+      !dimFields(e).some(function (f) { return f[1] === key; })) {
+    toast("请输入支持的正数尺寸，并先开启草图绘制"); return false;
+  }
+  var pre = captureState(), d = e.def;
   if (key === "len" && e.kind === "line") {
     var dx = d.bx - d.ax, dy = d.by - d.ay, L = Math.sqrt(dx * dx + dy * dy) || 1;
     d.bx = d.ax + dx / L * val; d.by = d.ay + dy / L * val;
-  } else if (key === "w" || key === "h") {
+  } else if (key === "len" && e.kind === "slot") d.len = val;
+  else if (key === "w" || key === "h") {
     var midx = (d.x0 + d.x1) / 2, midy = (d.y0 + d.y1) / 2, w = Math.abs(d.x1 - d.x0) / 2, h = Math.abs(d.y1 - d.y0) / 2;
     if (key === "w") w = val / 2; else h = val / 2;
     d.x0 = midx - w; d.x1 = midx + w; d.y0 = midy - h; d.y1 = midy + h;
@@ -12553,7 +12580,127 @@ function applyDim(e, key, val) {
   else if (key === "inDia") d.r = val / (2 * Math.cos(Math.PI / d.n));
   else if (key === "n") d.n = Math.max(3, Math.min(24, Math.round(val)));
   else return;
-  resample(e); refreshAll(); markDirty();
+  S.constraints.forEach(function (c) {
+    if (c.a !== e.id) return;
+    if (c.type === "length" && key === "len") c.value = val;
+    if (c.type === "radius" && (key === "dia" || key === "r")) c.value = d.r;
+  });
+  return commitSketchEdit(pre, e.id);
+}
+
+/* 轻量验证求解：方向/长度/半径 + 同平面关键点的刚性平移联动。
+   连接环无法保持时明确拒绝；不提供通用自由度或非线性求解。 */
+function constraintEntity(id) {
+  return S.entities.filter(function (e) { return e.id === id; })[0];
+}
+function constraintPoint(e, ref) {
+  if (!e) return null;
+  var d = e.def;
+  if (ref === "center" && e.kind === "rect") return point((d.x0 + d.x1) / 2, (d.y0 + d.y1) / 2);
+  if (ref === "center" && e.kind === "circle") return point(d.cx, d.cy);
+  if (e.kind === "line" && (ref === "a" || ref === "b")) return ref === "a" ? point(d.ax, d.ay) : point(d.bx, d.by);
+  return null;
+}
+function translateSketchEntity(e, dx, dy) {
+  var d = e.def;
+  if (e.kind === "line") { d.ax += dx; d.bx += dx; d.ay += dy; d.by += dy; }
+  else if (e.kind === "rect") { d.x0 += dx; d.x1 += dx; d.y0 += dy; d.y1 += dy; }
+  else { d.cx += dx; d.cy += dy; }
+}
+function solveConstraints(driver) {
+  var unary = {}, graph = {}, tol = 1e-6;
+  function bad(message) { S.constraintError = message; return false; }
+  S.constraintError = "";
+  for (var i = 0; i < S.constraints.length; i++) {
+    var c = S.constraints[i], a = constraintEntity(c.a), b = constraintEntity(c.b);
+    if (!a) return bad("约束引用的实体不存在");
+    if (/^(horizontal|vertical|length|radius)$/.test(c.type)) {
+      if ((c.type === "radius" && a.kind !== "circle") || (c.type !== "radius" && a.kind !== "line")) return bad("约束类型与实体不匹配");
+      var u = unary[a.id] || (unary[a.id] = {});
+      if (c.type === "length" || c.type === "radius") {
+        if (!(typeof c.value === "number" && isFinite(c.value) && c.value > 0)) return bad("约束尺寸必须为正数");
+        if (u[c.type] !== undefined && Math.abs(u[c.type] - c.value) > tol) return bad("固定尺寸相互冲突");
+        u[c.type] = c.value;
+      } else u[c.type] = true;
+    } else if (c.type === "concentric" || c.type === "coincident") {
+      if (!b || a.id === b.id || a.pl !== b.pl) return bad("重合约束需要同一基准面的两个实体");
+      if (c.type === "concentric" && (c.pa !== "center" || c.pb !== "center")) return bad("居中约束仅支持矩形中心和圆心");
+      if (!constraintPoint(a, c.pa) || !constraintPoint(b, c.pb)) return bad("仅支持直线端点、矩形中心和圆心重合");
+    } else return bad("暂不支持此约束类型");
+  }
+  var ids = Object.keys(unary);
+  for (i = 0; i < ids.length; i++) {
+    var e = constraintEntity(ids[i]), d = e.def, rule = unary[e.id];
+    if (rule.horizontal && rule.vertical) return bad("同一直线不能同时水平和垂直");
+    if (rule.radius !== undefined) d.r = rule.radius;
+    if (e.kind === "line") {
+      var dx = d.bx - d.ax, dy = d.by - d.ay, length = Math.hypot(dx, dy), target = rule.length || length;
+      if (!(target > tol)) return bad("零长度直线不能施加方向约束");
+      if (rule.horizontal) { d.bx = d.ax + (dx < 0 ? -target : target); d.by = d.ay; }
+      else if (rule.vertical) { d.by = d.ay + (dy < 0 ? -target : target); d.bx = d.ax; }
+      else if (rule.length) { d.bx = d.ax + (length > tol ? dx / length : 1) * target; d.by = d.ay + (length > tol ? dy / length : 0) * target; }
+    }
+  }
+  S.constraints.forEach(function (c) {
+    if (c.type !== "concentric" && c.type !== "coincident") return;
+    var a = constraintPoint(constraintEntity(c.a), c.pa), b = constraintPoint(constraintEntity(c.b), c.pb);
+    (graph[c.a] || (graph[c.a] = [])).push({ id: c.b, x: a.x - b.x, y: a.y - b.y });
+    (graph[c.b] || (graph[c.b] = [])).push({ id: c.a, x: b.x - a.x, y: b.y - a.y });
+  });
+  var shifts = {}, roots = Object.keys(graph);
+  if (graph[driver]) roots = [driver].concat(roots.filter(function (id) { return id !== driver; }));
+  for (i = 0; i < roots.length; i++) {
+    if (shifts[roots[i]]) continue;
+    shifts[roots[i]] = point(0, 0);
+    var queue = [roots[i]];
+    for (var k = 0; k < queue.length; k++) {
+      var id = queue[k], edges = graph[id], shift = shifts[id];
+      for (var j = 0; j < edges.length; j++) {
+        var edge = edges[j], next = point(shift.x + edge.x, shift.y + edge.y), old = shifts[edge.id];
+        if (old && dist(old, next) > tol) return bad("重合连接环与当前尺寸冲突，已保留原草图");
+        if (!old) { shifts[edge.id] = next; queue.push(edge.id); }
+      }
+    }
+  }
+  Object.keys(shifts).forEach(function (id) { var sh = shifts[id]; translateSketchEntity(constraintEntity(id), sh.x, sh.y); });
+  for (i = 0; i < S.entities.length; i++) {
+    resample(S.entities[i]);
+    if (S.entities[i].pts.some(function (p) { return !isFinite(p.x) || !isFinite(p.y); })) return bad("草图坐标无效");
+  }
+  return true;
+}
+function commitSketchEdit(pre, driver) {
+  if (!solveConstraints(driver)) {
+    var error = S.constraintError; restore(pre); S.constraintError = error; toast("约束失败：" + error); return false;
+  }
+  S.regionSel = []; pushState(pre); markDirty(); refreshAll(); return true;
+}
+function addConstraint(type, options) {
+  if (!S.sketchOn) { toast("请先开启草图绘制"); return false; }
+  options = options || {};
+  var sel = selectedEntities(), a = constraintEntity(options.a || (sel[0] && sel[0].id));
+  var b = constraintEntity(options.b || (sel[1] && sel[1].id));
+  if (!a || (!options.a && sel.length !== ((type === "concentric" || type === "coincident") ? 2 : 1))) { toast("请选择约束所需的一或两个实体"); return false; }
+  var pre = captureState(), c = { id: "c" + S.constraintSeq++, type: type, a: a.id };
+  if (type === "length") c.value = options.value === undefined ? Math.hypot(a.def.bx - a.def.ax, a.def.by - a.def.ay) : Number(options.value);
+  if (type === "radius") c.value = options.value === undefined ? a.def.r : Number(options.value);
+  if (type === "concentric" || type === "coincident") {
+    c.b = b && b.id; c.pa = options.pa || "center"; c.pb = options.pb || "center";
+  }
+  S.constraints.push(c);
+  if (!commitSketchEdit(pre, a.id)) return false;
+  toast("已添加持久约束"); return c.id;
+}
+function removeConstraint(id) {
+  if (!S.sketchOn || !S.constraints.some(function (c) { return c.id === id; })) return false;
+  var pre = captureState();
+  S.constraints = S.constraints.filter(function (c) { return c.id !== id; });
+  return commitSketchEdit(pre);
+}
+function moveConstrainedEntity(id, dx, dy) {
+  var e = constraintEntity(id);
+  if (!S.sketchOn || !e || !isFinite(dx) || !isFinite(dy) || ["line", "rect", "circle"].indexOf(e.kind) < 0) return false;
+  var pre = captureState(); translateSketchEntity(e, dx, dy); return commitSketchEdit(pre, id);
 }
 
 /* --------------------------------------------------------------------------
@@ -12849,6 +12996,26 @@ function refreshDyn() {
     mo.renderOrder = 26;
     S.dynGroup.add(mo);
   }
+  /* v33.82：动作捕捉的绿色虚线引导 */
+  if (S.inferGuide && S.inferGuide.a && S.inferGuide.b) {
+    var gpl = plane(), ga = S.inferGuide.a, gb = S.inferGuide.b;
+    var gdx = gb.x - ga.x, gdy = gb.y - ga.y, gl = Math.hypot(gdx, gdy) || 1;
+    var gext = 24 / gl;
+    var gpts = [
+      toWorldOn(gpl, ga.x - gdx * gext, ga.y - gdy * gext, 0.2),
+      toWorldOn(gpl, gb.x + gdx * gext, gb.y + gdy * gext, 0.2)
+    ];
+    var ggeo = new CL_T.BufferGeometry().setFromPoints(gpts);
+    /* ★ 必须**不透明**：three 把 transparent 对象排在所有不透明对象之后画，
+       引导线一旦开 transparent 就会盖住橙色橡皮筋预览线（实测整条线变绿虚线）。 */
+    var gline = new CL_T.LineSegments(ggeo, new CL_T.LineDashedMaterial({
+      color: 0x2f9e6b, dashSize: 2.4, gapSize: 1.8
+    }));
+    gline.computeLineDistances();
+    gline.material.depthTest = false;
+    gline.renderOrder = 24;
+    S.dynGroup.add(gline);
+  }
   S.scene3.add(S.dynGroup);
 }
 /* 尺寸标签：HTML 层，每帧按相机投影更新（任何视角都贴着实体）。
@@ -12916,16 +13083,18 @@ var ICONS = {
   trim: '<path d="M4 16 L16 4 M16 16 L4 4"/><path d="M8 5 l3 3 M13 13 l3 3"/>',
   mirror: '<path d="M10.5 3 v15" stroke-dasharray="2 2"/><path d="M7 6 L3 10.5 L7 15 Z"/><path d="M14 6 L18 10.5 L14 15 Z"/>',
   mirrorF: '<path d="M10.5 2 L18 6 v9 L10.5 19 L3 15 V6 Z"/><path d="M10.5 2 v17" stroke-dasharray="2 2"/><path d="M6 7.5 L8.5 8.6 L6 9.7 Z"/>',
-  face: '<path d="M4 14 L10 4 L17 8 L11 18 Z"/><path d="M4 14 L11 18 M10 4 L11 18" stroke-dasharray="2 2"/>'
+  face: '<path d="M4 14 L10 4 L17 8 L11 18 Z"/><path d="M4 14 L11 18 M10 4 L11 18" stroke-dasharray="2 2"/>',
+  drill: '<path d="M10.5 2.5 v6"/><path d="M8 8.5 h5 l-2.5 3.5 Z"/><path d="M10.5 12 v2.4"/><path d="M4 17.4 h13" stroke-dasharray="2 2"/>'
 };
 var TOOL_NAME = {
   select: "选择", multi: "多选", line: "直线", rect: "矩形", square: "正方形", circle: "圆",
   arc: "圆弧", ellipse: "椭圆", spline: "样条", slot: "槽", polygon: "多边形",
   linear: "线阵列", circular: "圆周阵列", trim: "强劲剪切", face: "拾取面",
-  mirror: "草图镜像", mirrorF: "特征镜像"
+  mirror: "草图镜像", mirrorF: "特征镜像", drill: "点选打孔"
 };
 var TOOL_GROUPS = [
   { key: "base", name: "选择", tools: ["select", "multi", "face", "trim"] },
+  { key: "solid", name: "实体", tools: ["drill"] },
   { key: "draw", name: "绘图", tools: ["line", "rect", "square", "circle", "arc", "ellipse", "spline", "slot", "polygon"] },
   { key: "array", name: "阵列", tools: ["linear", "circular"] },
   { key: "mirror", name: "镜像", tools: ["mirror", "mirrorF"] }
@@ -12946,7 +13115,7 @@ function renderRail() {
     var box = document.createElement("div");
     box.className = "cl-grp-tools";
     g.tools.forEach(function (t) {
-      var drawing = t !== "select" && t !== "face" && t !== "mirrorF" && t !== "multi";
+      var drawing = t !== "select" && t !== "face" && t !== "mirrorF" && t !== "multi" && t !== "drill";
       var b = document.createElement("button");
       b.className = "cl-tool" + ((t === "multi" ? S.multi : S.tool === t) ? " on" : "") + (drawing && !S.sketchOn ? " off" : "");
       b.setAttribute("data-tool", t);
@@ -12975,8 +13144,9 @@ function setTool(t) {
     return;
   }
   /* v33.47：特征镜像不依赖草图解锁；阵列/镜像都是「参数卡片」工具 */
-  var drawing = t !== "select" && t !== "face" && t !== "mirrorF";
+  var drawing = t !== "select" && t !== "face" && t !== "mirrorF" && t !== "drill";
   if (drawing && !S.sketchOn) { toast("草图已锁定 · 点底部「草图绘制」继续编辑"); return; }
+  if (S.drag && S.drag.e) cancelDraw();
   S.cornerStart = null; S.drag = null; S.modeMenuOpen = false;
   S.tool = t; S.preview = null; S.arcStep = 0; S.arcData = null; S.arcFree = null; S.splinePts = []; S.trimPts = null;
   hideSnap();
@@ -12997,6 +13167,7 @@ function setTool(t) {
     openMirrorDlg(t === "mirrorF");
   } else if (t === "trim") toast("按住拖过线段：自动剪到最近交点");
   else if (t === "face") toast("点一下模型的表面 → 生成该面的基准面并开始画草图");
+  else if (t === "drill") toast("点一下实体的表面（平面或曲面）→ 弹出打孔卡片；单指仍可转视角");
   else if (t === "arc") toast(arcModeHint());
   else if (t !== "select") toast("单指画图 · 自动吸附 · 双指平移/缩放 · 三指旋转视角");
 }
@@ -13173,6 +13344,9 @@ function snapPoint(p, opt) {
     }
   }
   if (bc) return bc;
+  /* v33.82：动作捕捉要排在「原点/轴/网格」之前 —— 否则画水平线时网格先吸住，
+     水平/垂直/相切永远轮不到。hard 模式只做上面三步「真几何」吸附。 */
+  if (opt && opt.hard) return null;
   /* 4) 原点 / 坐标轴 */
   var tolAxis = wpp * (opt.tol || 12) * 0.8;
   if (dist(p, { x: 0, y: 0 }) < tolAxis) return { x: 0, y: 0, tag: "原点" };
@@ -13205,6 +13379,7 @@ function showSnap(sx, sy, sp) {
   if (!el) return;
   if (!sp) { el.hidden = true; return; }
   el.style.left = sx + "px"; el.style.top = sy + "px";
+  el.classList.toggle("inf", !!sp.inf);        // v33.82：动作捕捉用绿标，与硬吸附的橙标区分
   $("clSnapTxt").textContent = (sp.tag ? sp.tag + " " : "") + "U " + (+sp.x.toFixed(2)) + "  V " + (+sp.y.toFixed(2));
   el.hidden = false;
 }
@@ -13221,6 +13396,7 @@ function hideSnap() { var el = $("clSnap"); if (el) el.hidden = true; }
  * 6. 草图绘制交互（全部经由射线投到当前基准面）
  * ------------------------------------------------------------------------ */
 function cancelDraw() {
+  if (S.drag && S.drag.e && S.drag.pre) restore(S.drag.pre);
   S.cornerStart = null;
   S.preview = null; S.drag = null; S.trimPts = null; S.splinePts = []; S.tap = null;
   S.arcStep = 0; S.arcData = null; S.arcFree = null;
@@ -13391,6 +13567,106 @@ function previewFrom(kind, p0, p1) {
   if (kind === "polygon") return newEntity("polygon", { cx: p0.x, cy: p0.y, r: Math.max(0.1, dist(p0, p1)), n: Math.max(3, S.polygonN | 0 || 6), rot: 0 });
   return null;
 }
+/* --------------------------------------------------------------------------
+ * 6.4 动作捕捉（v33.82）：参考 SolidWorks / SolidCraft 的 inferencing
+ *     画直线自动识别「水平 / 垂直 / 相切 / 垂直(⊥) / 平行 / 等长」，画圆识别「等半径」；
+ *     命中就把终点吸到精确位置，并在画布上沿该方向拉一条绿色虚线引导。
+ *     取点优先级：硬吸附（端点/中点/圆心/模型轮廓/草图上）> 动作捕捉 > 原点轴/网格
+ * ------------------------------------------------------------------------ */
+function drawTool(t) {
+  return t !== "select" && t !== "face" && t !== "trim" && t !== "drill";
+}
+function drawCtx() {
+  return { start: S.cornerStart || (S.drag && S.drag.start) || null, kind: S.tool };
+}
+var INFER_LABEL = { h: "≡ 水平", v: "∥ 垂直", tan: "◠ 相切", perp: "⊥ 垂直", para: "∥ 平行", eq: "= 等长", rad: "⌀ 等半径" };
+function inferLinePoint(p0, p) {
+  var wpp = worldPerPixel(), tol = wpp * 11;
+  var dx = p.x - p0.x, dy = p.y - p0.y, L = Math.hypot(dx, dy);
+  if (!(L > Math.max(tol, wpp * 8))) return null;         // 太短不猜（起点附近乱跳）
+  var best = null;
+  function take(q, key, guide) {
+    var d = Math.hypot(q.x - p.x, q.y - p.y);
+    if (!(d <= tol)) return;
+    if (best && d > best.d - 1e-9) return;                // 距离相同 → 先来的优先
+    best = { x: q.x, y: q.y, tag: INFER_LABEL[key], key: key, d: d, guide: guide || null };
+  }
+  function ray(a, b) { return { a: { x: a.x, y: a.y }, b: { x: b.x, y: b.y } }; }
+  /* ① 水平 / 垂直：把终点投到过起点的水平线、竖直线 */
+  take(point(p.x, p0.y), "h", null);
+  take(point(p0.x, p.y), "v", null);
+  /* ② 相切：从起点作已有圆/圆弧的切线，终点落在切点（软件里就是「画圆的切线」） */
+  S.entities.forEach(function (e) {
+    if (e.pl !== S.planeId || (e.kind !== "circle" && e.kind !== "arc")) return;
+    var c = point(e.def.cx, e.def.cy), r = e.def.r;
+    if (!(r > 1e-6)) return;
+    var d0 = dist(p0, c);
+    if (!(d0 > r + 1e-6)) return;                          // 起点在圆内/圆上：没有切线
+    var al = Math.acos(Math.min(1, r / d0)), base = Math.atan2(p0.y - c.y, p0.x - c.x);
+    [base + al, base - al].forEach(function (ang) {
+      var T = point(c.x + r * Math.cos(ang), c.y + r * Math.sin(ang));
+      if ((T.x - p0.x) * dx + (T.y - p0.y) * dy <= 0) return;     // 背后的切点不要
+      take(T, "tan", ray(p0, T));
+    });
+  });
+  /* ③ 平行 / 垂直(⊥) / 等长：与已有直线比 */
+  S.entities.forEach(function (e) {
+    if (e.pl !== S.planeId || e.kind !== "line") return;
+    var ex = e.def.bx - e.def.ax, ey = e.def.by - e.def.ay, el = Math.hypot(ex, ey);
+    if (!(el > 1e-6)) return;
+    var ux = ex / el, uy = ey / el;
+    var pa = dx * ux + dy * uy, pe = -dx * uy + dy * ux;
+    if (pa > 1e-6) take(point(p0.x + ux * pa, p0.y + uy * pa), "para", null);
+    if (Math.abs(pe) > 1e-6) {
+      var q2 = point(p0.x - uy * pe, p0.y + ux * pe);
+      if ((q2.x - p0.x) * dx + (q2.y - p0.y) * dy > 0) take(q2, "perp", null);
+    }
+    take(point(p0.x + dx * el / L, p0.y + dy * el / L), "eq", null);
+  });
+  if (!best) return null;
+  var g = best.guide;
+  if (!g) {                                                // 沿最终方向拉一条长引导线
+    var vx = best.x - p0.x, vy = best.y - p0.y, vl = Math.hypot(vx, vy) || 1;
+    var ext = Math.max(Math.abs(vx), Math.abs(vy)) + 40;
+    g = ray(p0, { x: p0.x + vx / vl * ext, y: p0.y + vy / vl * ext });
+  }
+  return { x: best.x, y: best.y, tag: best.tag, key: best.key, guide: g };
+}
+function inferCircleRadius(c, p) {
+  var wpp = worldPerPixel(), tol = wpp * 11, r = dist(c, p);
+  if (!(r > wpp * 6)) return null;
+  var best = null;
+  S.entities.forEach(function (e) {
+    if (e.pl !== S.planeId || (e.kind !== "circle" && e.kind !== "arc")) return;
+    var R = e.def.r;
+    if (!(R > 1e-6)) return;
+    var d = Math.abs(R - r);
+    if (d <= tol && (!best || d < best.d)) best = { r: R, d: d };
+  });
+  if (!best) return null;
+  return { r: best.r, tag: INFER_LABEL.rad + " R" + (+best.r.toFixed(2)) };
+}
+/* 绘图工具的统一取点：硬吸附 → 动作捕捉 → 原点/轴/网格 */
+function drawPointAt(p, ctx) {
+  var on = S.infer !== false && ctx && ctx.start;
+  /* 圆的「等半径」必须排在硬吸附之前：半径相等时光标天然贴着另一条圆弧，
+     on-curve 吸附（0.7 倍容差）会把等半径整段吃掉 —— 放在后面等于没有这个功能。 */
+  if (on && ctx.kind === "circle" && S.shapeMode.circle !== "edge") {
+    var cr0 = inferCircleRadius(ctx.start, p);
+    if (cr0) {
+      var v0x = p.x - ctx.start.x, v0y = p.y - ctx.start.y, l0 = Math.hypot(v0x, v0y) || 1;
+      return { p: point(ctx.start.x + v0x / l0 * cr0.r, ctx.start.y + v0y / l0 * cr0.r), tag: cr0.tag, infer: "rad" };
+    }
+  }
+  var hard = snapPoint(p, { hard: true });
+  if (hard) return { p: point(hard.x, hard.y), tag: hard.tag, hard: true };
+  if (on && ctx.kind === "line") {
+    var inf = inferLinePoint(ctx.start, p);
+    if (inf) return { p: point(inf.x, inf.y), tag: inf.tag, infer: inf.key, guide: inf.guide || null };
+  }
+  var soft = snapPoint(p);
+  return soft ? { p: point(soft.x, soft.y), tag: soft.tag } : { p: p, tag: "" };
+}
 function onDown(ev) {
   cam3AnimId++;                                  // 用户触摸 = 打断视角过渡动画
   S.modeMenuOpen = false; syncShapeMode();
@@ -13401,12 +13677,14 @@ function onDown(ev) {
   ball.classList.add("on"); ball.style.left = s.x + "px"; ball.style.top = s.y + "px";
   var p = raySketch(ev);
   if (!p) return;
-  /* v33.43：绘图工具按下先吸附（实体关键点/原点/轴/网格交点），并显示吸附指示 */
-  var isDraw = S.tool !== "select" && S.tool !== "face" && S.tool !== "trim";
+  /* v33.43：绘图工具按下先吸附（实体关键点/原点/轴/网格交点），并显示吸附指示
+     v33.82：接入动作捕捉 —— 按下那一刻也要按引导线取点，否则松手画出来的线会跳 */
+  var isDraw = drawTool(S.tool);
   if (isDraw) {
-    var sp = snapPoint(p);
-    if (sp) p = point(sp.x, sp.y);
-    showSnap(s.x, s.y, sp);
+    var dpa = drawPointAt(p, drawCtx());
+    p = dpa.p;
+    S.inferGuide = dpa.guide || null;
+    showSnap(s.x, s.y, dpa.tag ? { x: p.x, y: p.y, tag: dpa.tag, inf: dpa.infer } : null);
   }
   if (S.tool === "select") {
     /* v33.52 bug4b：贴近实体棱边（屏幕 ≤14px）→ 这次按下按"点棱边"处理，
@@ -13478,6 +13756,8 @@ function onDown(ev) {
     else toast("没点到模型表面 · 请点实体上的平面");
     return;
   }
+  /* v33.82 点选打孔：按下只登记轻点，松手没挪动才算拾取（这样单指还能先转视角） */
+  if (S.tool === "drill") { S.tap = { x: ev.clientX, y: ev.clientY, moved: false }; return; }
   if (S.tool === "arc") {
     var mode = arcMode();
     if (S.arcData && S.arcData.mode !== mode) { S.arcData = null; S.arcStep = 0; S.preview = null; }
@@ -13507,15 +13787,20 @@ function onMove(ev) {
   var p = raySketch(ev);
   if (!p) return;
   coordEl.textContent = "U " + p.x.toFixed(2) + "   V " + p.y.toFixed(2);
-  /* v33.43：绘图工具移动时吸附 + 指示（拖动已画实体时不吸附，避免跳动） */
-  var isDraw = S.tool !== "select" && S.tool !== "face" && S.tool !== "trim";
+  /* v33.43：绘图工具移动时吸附 + 指示（拖动已画实体时不吸附，避免跳动）
+     v33.82：加动作捕捉 —— 水平/垂直/相切/⊥/平行/等长/等半径，命中就吸到精确点并拉引导线 */
+  var isDraw = drawTool(S.tool);
   var freehand = S.tool === "arc" && S.arcFree && S.arcFree.free;
   if (isDraw && !(S.drag && S.drag.e) && !freehand) {
-    var sp = snapPoint(p);
-    if (sp) { coordEl.textContent = "U " + sp.x.toFixed(2) + "   V " + sp.y.toFixed(2); showSnap(s.x, s.y, sp); }
-    else hideSnap();
-    if (sp) p = point(sp.x, sp.y);
+    var dpm = drawPointAt(p, drawCtx());
+    p = dpm.p;
+    S.inferGuide = dpm.guide || null;
+    if (dpm.tag) {
+      coordEl.textContent = "U " + p.x.toFixed(2) + "   V " + p.y.toFixed(2);
+      showSnap(s.x, s.y, { x: p.x, y: p.y, tag: dpm.tag, inf: dpm.infer });
+    } else hideSnap();
   } else if (!isDraw) {
+    S.inferGuide = null;
     hideSnap();
   }
   if (S.tool === "arc") {
@@ -13546,7 +13831,10 @@ function onMove(ev) {
     else if (d.x0 !== undefined) { d.x0 += dx; d.x1 += dx; d.y0 += dy; d.y1 += dy; }
     else if (d.cx !== undefined) { d.cx += dx; d.cy += dy; }
     else if (d.pts) d.pts.forEach(function (q) { q.x += dx; q.y += dy; });
-    S.drag.last = p; S.drag.moved = true; resample(e); updateSketch3D();
+    if (!solveConstraints(e.id)) {
+      var error = S.constraintError; restore(S.drag.pre); toast("拖动失败：" + error); return;
+    }
+    S.regionSel = []; S.drag.last = p; S.drag.moved = true; resample(e); updateSketch3D();
   } else if (S.trimPts) {
     S.trimPts.push(p); refreshDyn();
   }
@@ -13774,7 +14062,10 @@ function onUp(ev) {
     addEntity("arc", def); refreshDyn();
     return;
   }
-  if (S.tap && !S.drag) { tapPick(ev); S.tap = null; return; }
+  if (S.tap && !S.drag) {
+    if (S.tool === "drill") drillTapPick(ev); else tapPick(ev);
+    S.tap = null; return;
+  }
   S.tap = null;
   if (S.drag && S.drag.start) {
     var end = raySketch(ev), sUp = pointerXY(ev), dg = S.drag;
@@ -13783,7 +14074,7 @@ function onUp(ev) {
       S.cornerStart = dg.start; S.drag = null;
       toast("第一角已确定 · 再点第二角"); return;
     }
-    if (end) { var se = snapPoint(end); if (se) end = point(se.x, se.y); S.preview = previewFrom(S.tool, dg.start, end); }
+    if (end) { var dpu = drawPointAt(end, { start: dg.start, kind: S.tool }); end = dpu.p; S.preview = previewFrom(S.tool, dg.start, end); }
     var pr = S.preview;
     if (pr && (pr.kind === "rect" && Math.min(Math.abs(pr.def.x1 - pr.def.x0), Math.abs(pr.def.y1 - pr.def.y0)) < worldPerPixel() * 2 || pr.kind === "square" && pr.def.size < worldPerPixel() * 2)) {
       S.cornerStart = twoPoint ? dg.start : null; S.drag = null; S.preview = null; refreshDyn();
@@ -13795,7 +14086,7 @@ function onUp(ev) {
       for (var i = 0; i < pr.pts.length; i++) span += dist(pr.pts[i], pr.pts[(i + 1) % pr.pts.length]);
       if (span > 1) addEntity(pr.kind, pr.def);
     }
-    S.preview = null; S.drag = null; refreshDyn();
+    S.preview = null; S.drag = null; S.inferGuide = null; refreshDyn();
     setTool("select"); toast("已切到选择工具 · 单指旋转视角");
   } else if (S.drag && S.drag.e) {
     /* v33.54 bug4：旧代码是**拖完才压快照** —— 栈顶那份就是"拖完之后的现状"，
@@ -13918,13 +14209,13 @@ function applyTrim(path) {
 /* --------------------------------------------------------------------------
  * 8. 阵列
  * ------------------------------------------------------------------------ */
-function transformDef(d, fn, ang) {
+function transformDef(d, fn, ang, kind) {
   if (d.ax !== undefined) { var a = fn(point(d.ax, d.ay)), b = fn(point(d.bx, d.by)); d.ax = a.x; d.ay = a.y; d.bx = b.x; d.by = b.y; }
   if (d.x0 !== undefined) { var ps = [point(d.x0, d.y0), point(d.x1, d.y0), point(d.x1, d.y1), point(d.x0, d.y1)].map(fn);
     d.x0 = Math.min.apply(null, ps.map(function (p) { return p.x; })); d.x1 = Math.max.apply(null, ps.map(function (p) { return p.x; }));
     d.y0 = Math.min.apply(null, ps.map(function (p) { return p.y; })); d.y1 = Math.max.apply(null, ps.map(function (p) { return p.y; })); }
   if (d.cx !== undefined) { var c = fn(point(d.cx, d.cy)); d.cx = c.x; d.cy = c.y; }
-  if (d.rot !== undefined && ang) d.rot = (d.rot || 0) + ang;
+  if (ang && (d.rot !== undefined || kind === "square" || kind === "ellipse" || kind === "slot" || kind === "polygon")) d.rot = (d.rot || 0) + ang;
   if (d.a0 !== undefined && ang) { d.a0 += ang; d.a1 += ang; }
   if (d.pts) d.pts = d.pts.map(fn);
 }
@@ -13938,10 +14229,14 @@ function patternEntities(kind, cfg) {
   if (!src.length) return out;
   for (i = 1; i < n; i++) {
     src.forEach(function (e) {
-      var cp = newEntity(e.kind, copyObj(e.def));
-      cp.closed = e.closed;
-      if (kind === "linear") transformDef(cp.def, function (p) { return point(p.x + cfg.dx * i, p.y + cfg.dy * i); }, 0);
-      else transformDef(cp.def, function (p) { return rotPt(p, point(cfg.cx, cfg.cy), cfg.angle * Math.PI / 180 * i); }, cfg.angle * Math.PI / 180 * i);
+      var cp = { id: "preview-" + e.id + "-" + i, kind: e.kind, def: copyObj(e.def), pts: [], closed: e.closed, sel: false, pl: e.pl };
+      var ang = kind === "linear" ? 0 : cfg.angle * Math.PI / 180 * i;
+      /* 旋转后的四个角保持原边长，不能用轴对齐包围盒替代轮廓。 */
+      if (cp.kind === "rect" && ang) {
+        cp.kind = "poly"; cp.def = { pts: keyPts(e), closed: e.closed };
+      }
+      if (kind === "linear") transformDef(cp.def, function (p) { return point(p.x + cfg.dx * i, p.y + cfg.dy * i); }, 0, cp.kind);
+      else transformDef(cp.def, function (p) { return rotPt(p, point(cfg.cx, cfg.cy), ang); }, ang, cp.kind);
       resample(cp); out.push(cp);
     });
   }
@@ -13955,7 +14250,7 @@ function applyPattern(kind, cfg) {
     toast(kind === "linear" ? "间距不能为 0" : "步距角不能为 0"); return false;
   }
   snapshot();
-  patternEntities(kind, cfg).forEach(function (e) { S.entities.push(e); });
+  patternEntities(kind, cfg).forEach(function (e) { e.id = "e" + (S.seq++); S.entities.push(e); });
   S.patPreview = null;
   refreshAll();
   toast("已生成 " + (n * src.length) + " 个实体（" + (kind === "linear" ? "线性" : "圆周") + "阵列）");
@@ -13971,6 +14266,8 @@ function closeDlg() {
   var d = dlgEl();
   if (d) d.hidden = true;
   S.dlg = null; S.patPreview = null;
+  S.drill = null; S.inferGuide = null;
+  drillPrevClear();
   if (S.scene3) refreshDyn();
 }
 function openDlg(html, okText) {
@@ -13978,12 +14275,18 @@ function openDlg(html, okText) {
   card.innerHTML = html + '<div class="cl-dlg-foot"><button id="dlgCancel">取消</button>' +
     '<button class="pri" id="dlgOk">' + esc(okText || "确定") + "</button></div>";
   dlgEl().hidden = false;
+  /* v33.82：keepTool 的卡片（点选打孔）取消/关闭后也保留工具，方便接着点下一个孔 */
+  function dlgExit() {
+    var keep = !!(S.dlg && S.dlg.keepTool);
+    closeDlg();
+    if (!keep) setTool("select");
+  }
   var x = card.querySelector("h5 s");
-  if (x) x.addEventListener("click", function () { closeDlg(); setTool("select"); });
-  $("dlgCancel").addEventListener("click", function () { closeDlg(); setTool("select"); });
+  if (x) x.addEventListener("click", dlgExit);
+  $("dlgCancel").addEventListener("click", dlgExit);
   $("dlgOk").addEventListener("click", function () {
     if (S.dlg && typeof S.dlg.ok === "function" && S.dlg.ok() === false) return;
-    closeDlg(); setTool("select");
+    dlgExit();
   });
 }
 function segHtml(id, opts, cur) {
@@ -14109,6 +14412,7 @@ function mirrorPoint(p, a, b) {
 }
 /* 镜像一条草图实体：能保持参数化的就保持，矩形遇到斜镜像线退化为闭合多段线 */
 function mirrorEntity(e, a, b) {
+  if (dist(a, b) < 1e-6) throw new Error("镜像线长度不能为 0");
   var fn = function (p) { return mirrorPoint(p, a, b); };
   var ang = 2 * Math.atan2(b.y - a.y, b.x - a.x);   // 反射后的方向角 = 2φ - θ
   var d = copyObj(e.def), q, q2;
@@ -14134,7 +14438,8 @@ function mirrorEntity(e, a, b) {
     var a0 = ang - d.a1; d.a1 = ang - d.a0; d.a0 = a0;     // 反射后扫掠方向反转
   } else if (e.kind === "square" || e.kind === "ellipse" || e.kind === "slot" || e.kind === "polygon") {
     q = fn(point(d.cx, d.cy)); d.cx = q.x; d.cy = q.y;
-    d.rot = ang - (d.rot || 0);
+    /* 正多边形首顶点以 -π/2 为起角，反射还需补 π（奇数边时不可省）。 */
+    d.rot = ang - (d.rot || 0) + (e.kind === "polygon" ? Math.PI : 0);
   } else if (e.kind === "spline" || e.kind === "poly") {
     d.pts = (d.pts || []).map(fn);
   }
@@ -14156,15 +14461,12 @@ function mirrorAxisLine() {
 function applySketchMirror() {
   var ax = mirrorAxisLine();
   if (!ax) { toast("请先选中当前基准面的一条直线作为镜像线"); return false; }
+  if (dist(ax.a, ax.b) < 1e-6) { toast("镜像线长度不能为 0"); return false; }
   var src = S.mirrorCfg.scope === "all" ? S.entities.filter(function (e) { return e.pl === S.planeId; }) : patternSources();
+  src = src.filter(function (e) { return !ax.id || e.id !== ax.id; });
   if (!src.length) { toast("没有可镜像的草图实体"); return false; }
   snapshot();
-  var made = [];
-  src.forEach(function (e) {
-    if (ax.id && e.id === ax.id) return;          // 镜像线自身不复制
-    made.push(mirrorEntity(e, ax.a, ax.b));
-  });
-  if (!made.length) { toast("没有生成镜像副本"); return false; }
+  var made = src.map(function (e) { return mirrorEntity(e, ax.a, ax.b); });
   if (!S.mirrorCfg.keep) S.entities = S.entities.filter(function (e) { return src.indexOf(e) < 0; });
   made.forEach(function (m) { S.entities.push(m); });
   S.entities.forEach(function (e) { e.sel = made.indexOf(e) >= 0; });
@@ -14174,25 +14476,24 @@ function applySketchMirror() {
 }
 /* 特征镜像：把当前累计实体按基准面镜像后合并（SW「镜像」特征的常用玩法） */
 function mirrorCSG(csg, pl) {
-  var g = csgGeom(csg), pos = g.getAttribute("position");
   var o = V3(pl.origin), n = V3(pl.n);
-  var arr = new Float32Array(pos.count * 3), i, k;
-  var refl = function (vi) {
-    var x = pos.getX(vi) - o.x, y = pos.getY(vi) - o.y, z = pos.getZ(vi) - o.z;
-    var dd = x * n.x + y * n.y + z * n.z;
-    return [o.x + x - 2 * dd * n.x, o.y + y - 2 * dd * n.y, o.z + z - 2 * dd * n.z];
-  };
-  for (i = 0; i < pos.count; i += 3) {
-    /* 反射会翻转绕序，按 a,c,b 写回，法向才朝外 */
-    var order = [0, 2, 1];
-    for (k = 0; k < 3; k++) {
-      var p = refl(i + order[k]), base = (i + k) * 3;
-      arr[base] = p[0]; arr[base + 1] = p[1]; arr[base + 2] = p[2];
-    }
+  if (n.lengthSq() < 1e-12) throw new Error("镜像面法向不能为 0");
+  n.normalize();
+  var offset = o.dot(n), V = CL_CSG.Vector;
+  function reflect(v, shift) {
+    var d = v.x * n.x + v.y * n.y + v.z * n.z - shift;
+    return new V(v.x - 2 * d * n.x, v.y - 2 * d * n.y, v.z - 2 * d * n.z);
   }
-  var g2 = new CL_T.BufferGeometry();
-  g2.setAttribute("position", new CL_T.Float32BufferAttribute(arr, 3));
-  return geomToCSG(g2);
+  /* 直接变换双精度多边形，保留细面、共享属性和顶点法向，不经过显示网格。 */
+  return CL_CSG.fromPolygons(csg.toPolygons().map(function (pg) {
+    var out = pg.clone();
+    out.vertices = pg.vertices.map(function (v) {
+      return new CL_CSG.Vertex(reflect(v.pos, offset), reflect(v.normal, 0));
+    }).reverse();
+    out.plane = new CL_CSG.Plane(reflect(pg.plane.normal, 0),
+      pg.plane.w - 2 * offset * (pg.plane.normal.x * n.x + pg.plane.normal.y * n.y + pg.plane.normal.z * n.z));
+    return out;
+  }));
 }
 function applyFeatureMirror() {
   if (!S.solid) { toast("还没有实体 · 先拉伸出一个模型再镜像"); return false; }
@@ -14837,7 +15138,7 @@ function rebuildFeatures() {
         else if (ft.bool === "cut") solid = solid.subtract(c);
         else solid = solid.union(c);
       } else if (ft.t === "hole") {
-        if (solid) solid = solid.subtract(holeCSGOn(ft.pl, ft.cfg));
+        if (solid) solid = solid.subtract(holeCSGOn(ft.pl, ft.cfg, solid));
       } else if (ft.t === "mirror") {
         /* v33.47 特征镜像：把「到此为止」的实体按镜像面翻一份再合并 */
         if (solid) {
@@ -14915,6 +15216,7 @@ function rebuildFeatures() {
   rebuild3D();
 }
 function markDirty() {
+  S.constraints = S.constraints.filter(function (c) { return constraintEntity(c.a) && (!c.b || constraintEntity(c.b)); });
   clearTimeout(S.rebuildTimer);
   S.rebuildTimer = setTimeout(function () { S.rebuildTimer=0; if (S.active) rebuildFeatures(); }, 60);
 }
@@ -15893,66 +16195,323 @@ function relocateFillet(solid, ft) {
   return chain.map(function (s) { return { a: [s.a.x, s.a.y, s.a.z], b: [s.b.x, s.b.y, s.b.z] }; });
 }
 function fillet(radius) {
-  var r = Math.max(0.2, Math.min(20, num(radius, 2)));
-  /* v33.57 bug1：多选棱一起圆角 —— 每条链各推一个 fillet 特征
-     （各自 relocateFillet 跟随草图联动），角部交汇由 rebuildFeatures 统一补面。 */
-  var edges = (S.pickedEdges && S.pickedEdges.length) ? S.pickedEdges : (S.pickedEdge ? [S.pickedEdge] : []);
-  if (!S.solid || !edges.length) { toast("请先用「选择」工具点一条棱边（开「多选」可点多条一起圆角）"); return; }
-  var pre = captureState();
-  var pushed = 0, segsTotal = 0;
-  edges.forEach(function (pe) {
-    /* v33.51 bug4：整条棱链（曲线棱 = 整圈折线）逐段做圆角，而不是只处理拾取的那一段 */
-    var chain = edgeChainFrom(pe);
-    var segsOk = [];
-    var exact = chain.length > 1;          // 整链：每段按精确长度扫，避免相邻段重叠多啃
-    chain.forEach(function (sg) {
-      if (filletCutter(S.solid, { a: sg.a.clone(), b: sg.b.clone() }, r, exact)) {
-        segsOk.push({ a: [sg.a.x, sg.a.y, sg.a.z], b: [sg.b.x, sg.b.y, sg.b.z] });
-      }
-    });
-    if (!segsOk.length) return;
-    /* v33.54 bug2：记下实体此刻的包围盒中心当锚点，重建时用它把棱段一起搬走 */
-    S.features.push({ t: "fillet", radius: r, seg: segsOk[0], chain: segsOk, anchor: csgCenter(S.solid) });
-    pushed++; segsTotal += segsOk.length;
-  });
-  if (!pushed) {
-    toast("该棱边无法识别相邻两面（可换一条直棱）");
-    return;
+  var r = typeof radius === "number" ? radius :
+    (typeof radius === "string" && radius.trim() ? Number(radius) : NaN);
+  if (!isFinite(r) || r < 0.2 || r > 20) {
+    toast("圆角半径须为 0.2～20 mm 的有限数值，请调整后重试"); return false;
   }
+  var edges = (S.pickedEdges && S.pickedEdges.length) ? S.pickedEdges : (S.pickedEdge ? [S.pickedEdge] : []);
+  if (!S.solid || !edges.length) {
+    toast("请先用「选择」工具点一条棱边（开「多选」可点多条一起圆角）"); return false;
+  }
+  var originalSolid = S.solid, originalFeatures = S.features;
+  var candidates = [], segsTotal = 0, pre, failure = "";
+  var render3D = rebuild3D;
+  try {
+    var beforeVolume = csgVolume(originalSolid);
+    if (!isFinite(beforeVolume) || beforeVolume <= 0) throw new Error("原模型不是有效实体");
+    edges.forEach(function (pe) {
+      var chain = edgeChainFrom(pe), segsOk = [], exact = chain.length > 1;
+      chain.forEach(function (sg) {
+        if (!filletCutter(originalSolid, { a: sg.a.clone(), b: sg.b.clone() }, r, exact))
+          throw new Error("选中棱链无法完整识别相邻两面，请换棱或调整半径");
+        segsOk.push({ a: [sg.a.x, sg.a.y, sg.a.z], b: [sg.b.x, sg.b.y, sg.b.z] });
+      });
+      if (!segsOk.length) throw new Error("该棱边无法识别相邻两面（可换一条直棱）");
+      candidates.push({ t: "fillet", radius: r, seg: segsOk[0], chain: segsOk, anchor: csgCenter(originalSolid) });
+      segsTotal += segsOk.length;
+    });
+    pre = captureState();
+    /* 试算只改候选特征与实体；显示成功后再刷新，失败不丢模型、选边和高亮。
+       既有特征用副本重建，避免 ft.error 污染原特征。 */
+    S.features = copyObj(originalFeatures).concat(candidates);
+    rebuild3D = function () {};
+    rebuildFeatures();
+    var failed = S.features.filter(function (ft) { return !!ft.error; })[0];
+    if (failed) throw new Error(failed.error);
+    if (!S.solid || !S.solid.toPolygons().length) throw new Error("重建结果为空实体，请减小半径或换棱");
+    var afterVolume = csgVolume(S.solid), tolerance = Math.max(1e-8, beforeVolume * 1e-10);
+    if (!isFinite(afterVolume) || afterVolume <= 0) throw new Error("重建结果不是有效实体，请调整半径");
+    if (beforeVolume - afterVolume <= tolerance)
+      throw new Error("重建未产生有效圆角变化，请调整半径或重新选棱");
+  } catch (e) {
+    failure = e.message || "圆角重建失败，请调整半径或重新选棱";
+  } finally {
+    rebuild3D = render3D;
+  }
+  if (failure) {
+    S.features = originalFeatures; S.solid = originalSolid;
+    toast("圆角失败：" + failure + " · 已保留原模型和选边");
+    return false;
+  }
+  rebuild3D();
   S.pickedEdge = null; S.pickedEdges = []; clearEdgeHighlight();
-  rebuildFeatures();
   pushState(pre);
-  toast("已生成 R" + r + " 圆角（" + pushed + " 条棱 / " + segsTotal + " 段）· 随草图联动");
+  toast("已生成 R" + r + " 圆角（" + candidates.length + " 条棱 / " + segsTotal + " 段）· 随草图联动");
+  return true;
 }
-function holeCSGOn(pl, cfg) {
-  var start = toWorldOn(pl, cfg.x, cfg.y, -cfg.depth - 1);
-  var end = toWorldOn(pl, cfg.x, cfg.y, 2);
-  var r = Math.max(0.2, cfg.d / 2);
-  var c = CL_CSG.cylinder({ start: [start.x, start.y, start.z], end: [end.x, end.y, end.z], radius: r, slices: 32 });
-  if (cfg.type === "counterbore" && cfg.cbD > cfg.d) {
-    var s2 = toWorldOn(pl, cfg.x, cfg.y, -cfg.cbDepth), e2 = toWorldOn(pl, cfg.x, cfg.y, 2);
-    c = c.union(CL_CSG.cylinder({ start: [s2.x, s2.y, s2.z], end: [e2.x, e2.y, e2.z], radius: cfg.cbD / 2, slices: 32 }));
-  } else if (cfg.type === "countersink" && cfg.csAngle > 5 && cfg.csAngle < 179) {
-    var h = (cfg.cbD - cfg.d) / 2 / Math.tan(cfg.csAngle * Math.PI / 360);
-    if (h > 0.1) {
-      var cone = new CL_T.CylinderGeometry(cfg.cbD / 2, r, h, 32, 1, false);
-      cone.rotateX(Math.PI / 2);
-      cone.translate(0, 0, -h / 2);
-      var m = planeMatrixOn(pl);
-      m.setPosition(toWorldOn(pl, cfg.x, cfg.y, 0));
-      cone.applyMatrix4(m);
-      c = c.union(geomToCSG(cone)); cone.dispose();
+/* --------------------------------------------------------------------------
+ * 10.1 打孔几何（v33.82 重写）
+ * --------------------------------------------------------------------------
+ * 用户报「输入的孔参数和实际打出的孔不一样」。探针 work317/probe_hole1.js 实测三条：
+ *  ① **孔轴方向写死成「-基准面法向」**。正视/俯视/左视基准面把材料拉伸在 **+n** 侧，
+ *     于是 Φ6 深 12 打在 40×40×10 板上，去掉体积 56.19 = 截面积×2 —— 只钻进 2mm，
+ *     而且**任何 ≥2 的深度结果完全一样**（终点恒在 +2，起点 -depth-1 早就跨过了整块料）。
+ *  ② 盲孔**系统性多钻 1mm**（起点 -depth-1）：拾取面基准面上深度 4 实测掉 5mm 的料。
+ *  ③ 沉孔/沉头孔沿用同一条错误轴向，沉孔径/深也跟着错（去掉 156 vs 期望 431）。
+ *
+ * 现在：孔轴一律「从基准面指向**材料内部**」
+ *   · 自动判向：孔心处沿 ±n 各探 0.6mm，哪边有材料往哪边钻（dirSign 可强制 ±）；
+ *   · 入口抬到表面外 HOLE_OUT：只为躲开与表面共面（BSP 共面是历次孔口缺口/毛刺的根源）；
+ *   · 盲孔止于**精确 depth**，不做任何过钻补偿；孔比料厚时自然贯穿（刀具端盖落在材料外）；
+ *   · 通孔（through / depth<=0）直钻 HOLE_THROUGH，从另一面干净穿出。
+ * ------------------------------------------------------------------------ */
+var HOLE_OUT = 0.25;        // 入口抬到材料表面外 0.25mm（不影响孔径与有效深度）
+var HOLE_THROUGH = 1000;    // 通孔长度兜底值（拿不到实体时用）
+/* 实体包围盒对角线 —— 通孔刀具只要比它长就一定能穿出去，比拍一个 1000mm 更稳 */
+function solidDiagOf(csg) {
+  if (!csg) return 0;
+  var mnx = 1e9, mny = 1e9, mnz = 1e9, mxx = -1e9, mxy = -1e9, mxz = -1e9;
+  csg.toPolygons().forEach(function (pg) {
+    pg.vertices.forEach(function (v) {
+      var p = v.pos;
+      if (p.x < mnx) mnx = p.x; if (p.x > mxx) mxx = p.x;
+      if (p.y < mny) mny = p.y; if (p.y > mxy) mxy = p.y;
+      if (p.z < mnz) mnz = p.z; if (p.z > mxz) mxz = p.z;
+    });
+  });
+  if (!(mxx >= mnx)) return 0;
+  return Math.hypot(mxx - mnx, mxy - mny, mxz - mnz);
+}
+/* 孔轴方向（单位向量，指向材料内部） */
+function holeDirOn(pl, cfg, solid) {
+  var n = V3(pl.n).clone().normalize();
+  var sign = num(cfg && cfg.dirSign, 0);
+  if (sign > 0) return n;
+  if (sign < 0) return n.clone().negate();
+  if (solid) {
+    var o = toWorldOn(pl, num(cfg && cfg.x, 0), num(cfg && cfg.y, 0), 0);
+    var plus = csgContainsPoint(solid, o.clone().addScaledVector(n, 0.6));
+    var minus = csgContainsPoint(solid, o.clone().addScaledVector(n, -0.6));
+    if (plus && !minus) return n;
+    if (minus && !plus) return n.clone().negate();
+  }
+  /* 两侧都有料（基准面埋在实体中间）/ 该处已经没料：按「面外法向朝外」的经典语义 */
+  return n.clone().negate();
+}
+/* 以孔心为原点、dir 为 +Z 的右手系（局部 +z 就是钻孔方向） */
+function holeFrameOn(o, dir, pl) {
+  var n = dir.clone().normalize();
+  var u = V3(pl.u).clone();
+  u.addScaledVector(n, -u.dot(n));
+  if (u.lengthSq() < 1e-6) { u.set(1, 0, 0); u.addScaledVector(n, -u.dot(n)); }
+  if (u.lengthSq() < 1e-6) { u.set(0, 1, 0); u.addScaledVector(n, -u.dot(n)); }
+  u.normalize();
+  var v = new CL_T.Vector3().crossVectors(n, u).normalize();   // u×v = n → 右手系
+  var m = new CL_T.Matrix4().makeBasis(u, v, n);
+  m.setPosition(o);
+  return m;
+}
+/* 从 o 沿 dir 走，材料有多厚（点选打孔预览用，1mm 粗扫；连续 3 格在料外就收工） */
+function solidDepthAlong(o, dir, maxD) {
+  if (!S.solid) return 0;
+  var p = o.clone(), last = 0, outRun = 0, lim = maxD || 160;
+  for (var t = 0.5; t <= lim; t += 1) {
+    p.copy(o).addScaledVector(dir, t);
+    if (csgContainsPoint(S.solid, p)) { last = t; outRun = 0; }
+    else { outRun++; if (outRun >= 3) break; }
+  }
+  return last;
+}
+function holeCSGOn(pl, cfg, solid) {
+  var d = Math.abs(num(cfg.d, 6)) || 6;
+  var r = Math.max(0.2, d / 2);
+  var depth = num(cfg.depth, 0);
+  var through = !!cfg.through || !(depth > 0);
+  var dir = holeDirOn(pl, cfg, solid);
+  var o = toWorldOn(pl, num(cfg.x, 0), num(cfg.y, 0), 0);
+  var a = o.clone().addScaledVector(dir, -HOLE_OUT);
+  var thruLen = Math.max(60, solidDiagOf(solid) + 10);
+  var b = o.clone().addScaledVector(dir, through ? thruLen : depth);
+  var c = CL_CSG.cylinder({ start: [a.x, a.y, a.z], end: [b.x, b.y, b.z], radius: r, slices: 32 });
+  if (cfg.type === "counterbore") {
+    var cbD = Math.max(d + 0.2, num(cfg.cbD, d + 4));
+    var cbDepth = Math.max(0.1, num(cfg.cbDepth, 4));
+    var b2 = o.clone().addScaledVector(dir, cbDepth);
+    c = c.union(CL_CSG.cylinder({ start: [a.x, a.y, a.z], end: [b2.x, b2.y, b2.z], radius: cbD / 2, slices: 32 }));
+  } else if (cfg.type === "countersink") {
+    var ang = num(cfg.csAngle, 90); if (!(ang > 5 && ang < 175)) ang = 90;
+    var cbD2 = Math.max(d + 0.2, num(cfg.cbD, d + 4));
+    var half = Math.tan(ang * Math.PI / 360);
+    var h = (cbD2 - d) / 2 / half;             // 沉头锥的单边深度（由角度解析得出）
+    if (h > 0.05) {
+      var rTop = r + (h + HOLE_OUT) * half;
+      /* ★ 局部 +z 就是「钻进材料的方向」（见 holeCSGOn 里 a/b 的取法）：
+         所以**大端在 -HOLE_OUT（表面外）**、小端在 +h（材料内），别照搬旧版把符号写反。 */
+      var g = new CL_T.CylinderGeometry(r, rTop, h + HOLE_OUT, 32, 1, false);
+      g.rotateX(Math.PI / 2);                  // 轴 +Y → +Z（radiusTop 落在 +z）
+      g.translate(0, 0, (h - HOLE_OUT) / 2);   // → 跨 z∈[-HOLE_OUT, +h]
+      g.applyMatrix4(holeFrameOn(o, dir, pl));
+      c = c.union(geomToCSG(g)); g.dispose();
     }
   }
   return c;
 }
-function drillHole(cfg) {
-  if (!S.solid) { toast("请先生成一个实体"); return; }
+function drillHole(cfg, plOverride) {
+  if (!S.solid) { toast("请先生成一个实体"); return false; }
+  var c = copyObj(cfg || {});
+  if (c.through) c.depth = 0;
+  if (!(num(c.d, 0) > 0.1)) { toast("孔径须大于 0.1mm"); return false; }
+  if (!c.through && !(num(c.depth, 0) > 0.05)) { toast("深度须大于 0，或勾选「通孔」"); return false; }
   var pre = captureState();
-  S.features.push({ t: "hole", cfg: copyObj(cfg), pl: copyObj(plane()) });
+  var ft = { t: "hole", cfg: c, pl: copyObj(plOverride || plane()) };
+  S.features.push(ft);
   rebuildFeatures();
+  if (ft.error) { S.features.pop(); rebuildFeatures(); toast(ft.error); return false; }
   pushState(pre);
-  toast("已在 (" + cfg.x + ", " + cfg.y + ") 打孔 · 随草图联动");
+  toast((c.through ? "通孔" : "盲孔 " + (+c.depth.toFixed(2)) + "mm") + " · Φ" + (+c.d.toFixed(2)) +
+    (c.type === "counterbore" ? " + 沉孔 Φ" + c.cbD : c.type === "countersink" ? " + 沉头 " + c.csAngle + "°" : "") +
+    " 已打出");
+  return true;
+}
+
+/* --------------------------------------------------------------------------
+ * 10.2 点选打孔（v33.82）
+ *   点实体表面（平面或曲面）→ 取该点的表面法向当孔轴，弹卡片调参数（实时预览），
+ *   确定后按「世界坐标快照基准面」存成一条 hole 特征 —— 与按坐标打孔走同一套重建。
+ * ------------------------------------------------------------------------ */
+function beginDrillAt(hit) {
+  if (!S.solid) { toast("请先拉伸出一个实体"); return null; }
+  var nrm = hit.face.normal.clone();
+  var nmat = new CL_T.Matrix3().getNormalMatrix(hit.object.matrixWorld);
+  nrm.applyMatrix3(nmat).normalize();
+  var p = hit.point.clone();
+  /* 表面法向朝外 → 反方向是材料；若拾取到孔壁/内腔（法向朝内），点内测试会给出正解。
+     比"猜三角绕序"稳：CSG 输出里同平面可能有重复面。 */
+  var inward = csgContainsPoint(S.solid, p.clone().addScaledVector(nrm, 0.4));
+  var dir = inward ? nrm.clone() : nrm.clone().negate();
+  var u = (Math.abs(dir.z) < 0.9 ? new CL_T.Vector3(0, 0, 1) : new CL_T.Vector3(1, 0, 0));
+  u.addScaledVector(dir, -u.dot(dir)); u.normalize();
+  var v = new CL_T.Vector3().crossVectors(dir, u).normalize();
+  S.drill = { p: p, n: dir, u: u, v: v, out: nrm };
+  S.drillSpan = 0; S.drillSpanKey = "";
+  S.drillCfg.x = 0; S.drillCfg.y = 0;
+  openDrillDlg();
+  return S.drill;
+}
+function drillTapPick(ev) {
+  var hit = pickFaceAt(ev.clientX, ev.clientY);
+  if (!hit) { toast("没点到实体表面 · 请点实体上的平面或曲面"); return; }
+  beginDrillAt(hit);
+}
+function drillPrevClear() {
+  if (S.drillGroup && S.scene3) { S.scene3.remove(S.drillGroup); disposeGroup(S.drillGroup); }
+  S.drillGroup = null;
+}
+function drillPlaneOf(f) {
+  return { origin: [f.p.x, f.p.y, f.p.z], u: [f.u.x, f.u.y, f.u.z], v: [f.v.x, f.v.y, f.v.z], n: [f.n.x, f.n.y, f.n.z] };
+}
+/* 实时预览：半透明孔柱 + 口部圆环（长度按「通孔 = 当前实体实测厚度」） */
+function drillPrevRefresh() {
+  drillPrevClear();
+  var f = S.drill, c = S.drillCfg;
+  if (!f || !S.scene3) return;
+  var pl = drillPlaneOf(f);
+  var r = Math.max(0.1, (num(c.d, 6) || 6) / 2);
+  var through = !!c.through || !(num(c.depth, 0) > 0);
+  var len = through ? Math.max(3, num(S.drillSpan, 0) || 15) : Math.max(0.5, num(c.depth, 1));
+  var grp = new CL_T.Group();
+  var g = new CL_T.CylinderGeometry(r, r, len, 28, 1, true);
+  g.rotateX(Math.PI / 2);                       // 轴 +Y → +Z
+  g.translate(0, 0, len / 2 - 0.02);
+  g.applyMatrix4(holeFrameOn(f.p, f.n, pl));
+  /* depthTest:false —— 孔柱在材料**里面**，正常深度测试会被表面挡住，
+     预览就成了一个看不出深浅的圆圈；关掉深度当"透视幽灵"画出来，深度一眼可见。 */
+  var mesh = new CL_T.Mesh(g, new CL_T.MeshBasicMaterial({
+    color: 0xe08a2e, transparent: true, opacity: 0.26, side: CL_T.DoubleSide,
+    depthWrite: false, depthTest: false
+  }));
+  mesh.renderOrder = 23;
+  grp.add(mesh);
+  var ring = [], i;
+  for (i = 0; i <= 44; i++) {
+    var a2 = i / 44 * Math.PI * 2;
+    ring.push(toWorldOn(pl, r * Math.cos(a2), r * Math.sin(a2), 0.05));
+  }
+  var rlg = new CL_T.BufferGeometry().setFromPoints(ring);   // ★ Line 也要 BufferGeometry（给点数组会炸 morphAttributes）
+  var rl = new CL_T.Line(rlg, new CL_T.LineBasicMaterial({ color: 0xd9642a }));
+  rl.material.depthTest = false; rl.renderOrder = 25;
+  grp.add(rl);
+  S.drillGroup = grp;
+  S.scene3.add(grp);
+  if (through) {
+    var key = f.p.x.toFixed(2) + "|" + f.p.y.toFixed(2) + "|" + f.p.z.toFixed(2) + "|" + f.n.x.toFixed(3);
+    if (S.drillSpanKey !== key) {           // 换点才实测厚度，改参数不重算
+      S.drillSpanKey = key;
+      S.drillSpan = solidDepthAlong(f.p, f.n, 150);
+      drillPrevRefresh();
+    }
+  }
+}
+function readDrillCfg() {
+  var c = S.drillCfg, e;
+  if ((e = $("hdD"))) c.d = Math.max(0.2, num(e.value, c.d));
+  if ((e = $("hdThru"))) c.through = !!e.checked;
+  if ((e = $("hdDep"))) { e.disabled = c.through; c.depth = Math.max(0, num(e.value, c.depth)); }
+  if ((e = $("hdType")) && ["normal", "counterbore", "countersink"].indexOf(e.value) >= 0) c.type = e.value;
+  if ((e = $("hdCbD"))) c.cbD = Math.max(0.2, num(e.value, c.cbD));
+  if ((e = $("hdCbDep"))) c.cbDepth = Math.max(0.1, num(e.value, c.cbDepth));
+  if ((e = $("hdCs"))) c.csAngle = Math.max(10, Math.min(170, num(e.value, c.csAngle)));
+  if ((e = $("hdX"))) c.x = num(e.value, c.x);
+  if ((e = $("hdY"))) c.y = num(e.value, c.y);
+  var row = $("hdCbRow"); if (row) row.style.display = c.type === "normal" ? "none" : "";
+  row = $("hdCbDepRow"); if (row) row.style.display = c.type === "counterbore" ? "" : "none";
+  row = $("hdCsRow"); if (row) row.style.display = c.type === "countersink" ? "" : "none";
+}
+function drillCommit() {
+  readDrillCfg();
+  var f = S.drill;
+  if (!f) return false;
+  var pl = {
+    id: "dh" + (S.planes.length + 1), name: "孔轴基准面", tag: "点选", type: "face",
+    origin: [+f.p.x.toFixed(4), +f.p.y.toFixed(4), +f.p.z.toFixed(4)],
+    u: [+f.u.x.toFixed(5), +f.u.y.toFixed(5), +f.u.z.toFixed(5)],
+    v: [+f.v.x.toFixed(5), +f.v.y.toFixed(5), +f.v.z.toFixed(5)],
+    n: [+f.n.x.toFixed(5), +f.n.y.toFixed(5), +f.n.z.toFixed(5)],
+    color: "#e39743"
+  };
+  var ok = drillHole(copyObj(S.drillCfg), pl);
+  if (ok) S.drill = null;
+  else drillPrevRefresh();
+  return ok;
+}
+function openDrillDlg() {
+  var c = S.drillCfg, f = S.drill;
+  if (!f) return;
+  S.dlg = { kind: "drill", keepTool: true, ok: drillCommit };
+  var unit = ' style="font-style:normal;font-size:10px;color:#9aa9bb"';
+  var body = '<h5>点选打孔<s id="dlgX">✕</s></h5>' +
+    '<div class="cl-dlg-sub">孔轴 = 拾取点处的表面法向，朝材料内部钻 · 改参数即时预览</div>' +
+    '<div class="cl-dlg-row"><span>直径</span><input id="hdD" type="number" step="0.5" min="0.2" value="' + c.d + '"><em' + unit + '>mm</em></div>' +
+    '<div class="cl-dlg-row"><span>深度</span><input id="hdDep" type="number" step="0.5" min="0" value="' + c.depth + '"' + (c.through ? " disabled" : "") + '><em' + unit + '>mm</em></div>' +
+    '<label class="cl-dlg-chk"><input type="checkbox" id="hdThru"' + (c.through ? " checked" : "") + '> 通孔（钻穿，忽略深度）</label>' +
+    '<div class="cl-dlg-row"><span>类型</span><select id="hdType">' +
+      [["normal", "常规孔"], ["counterbore", "沉孔"], ["countersink", "沉头孔"]].map(function (o) {
+        return '<option value="' + o[0] + '"' + (c.type === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
+      }).join("") + "</select></div>" +
+    '<div class="cl-dlg-row" id="hdCbRow"><span>沉孔径</span><input id="hdCbD" type="number" step="0.5" value="' + c.cbD + '"></div>' +
+    '<div class="cl-dlg-row" id="hdCbDepRow"><span>沉孔深</span><input id="hdCbDep" type="number" step="0.5" value="' + c.cbDepth + '"></div>' +
+    '<div class="cl-dlg-row" id="hdCsRow"><span>沉头角</span><input id="hdCs" type="number" step="5" value="' + c.csAngle + '"><em' + unit + '>°</em></div>' +
+    '<div class="cl-dlg-row"><span>偏移U/V</span><input id="hdX" type="number" step="1" value="' + c.x + '"><input id="hdY" type="number" step="1" value="' + c.y + '"></div>';
+  openDlg(body, "打孔");
+  readDrillCfg();
+  ["hdD", "hdDep", "hdThru", "hdType", "hdCbD", "hdCbDep", "hdCs", "hdX", "hdY"].forEach(function (id) {
+    var el = $(id);
+    if (!el) return;
+    el.addEventListener("input", function () { readDrillCfg(); drillPrevRefresh(); });
+    el.addEventListener("change", function () { readDrillCfg(); drillPrevRefresh(); });
+  });
+  drillPrevRefresh();
 }
 
 /* --------------------------------------------------------------------------
@@ -16177,6 +16736,21 @@ function renderInspector() {
     '<label style="flex:1;display:flex;gap:4px;align-items:center;font-size:11px;color:#7b8ca2"><input type="checkbox" id="vGrid"' + (S.grid ? " checked" : "") + '>网格</label></div>';
   html += "</div>";
 
+  html += '<div class="cl-sec" data-sec="constraints"><h4>持久约束 · 验证版<i>▾</i></h4>';
+  html += '<div class="cl-hint">支持单线方向/定长、圆定半径；多选两个矩形/圆可居中。首个实体定位，拖动任一实体会联动。尺寸编辑同步更新固定值。</div>';
+  if (S.sketchOn) {
+    if (sel.length === 1 && sel[0].kind === "line") html += '<div class="cl-row"><button class="cl-btn" data-constraint="horizontal">水平</button><button class="cl-btn" data-constraint="vertical">垂直</button><button class="cl-btn" data-constraint="length">定长</button></div>';
+    if (sel.length === 1 && sel[0].kind === "circle") html += '<div class="cl-row"><button class="cl-btn" data-constraint="radius">固定当前半径</button></div>';
+    if (sel.length === 2 && sel.every(function (e) { return e.pl === p.id && (e.kind === "rect" || e.kind === "circle"); })) html += '<div class="cl-row"><button class="cl-btn" data-constraint="concentric">中心重合 / 同心</button></div>';
+  }
+  html += '<div class="cl-list">';
+  S.constraints.forEach(function (c) {
+    var e = constraintEntity(c.a); if (!e || e.pl !== p.id) return;
+    var name = { horizontal: "水平", vertical: "垂直", length: "定长", radius: "半径", concentric: "中心重合", coincident: "点重合" }[c.type];
+    html += '<div class="cl-ent"><b>' + esc(name + " · " + c.a + (c.b ? " ↔ " + c.b : "") + (c.value !== undefined ? " = " + +c.value.toFixed(3) + " mm" : "")) + '</b>' + (S.sketchOn ? '<s role="button" title="删除约束" data-remove-constraint="' + esc(c.id) + '">×</s>' : '') + '</div>';
+  });
+  html += '</div><div class="cl-hint">点重合 API 支持直线 a/b 端点、矩形/圆 center；连接环冲突会回滚。</div></div>';
+
   html += '<div class="cl-sec" data-sec="feat"><h4>特征参数 <span>' + S.features.length + " 个特征</span><i>▾</i></h4>" +
     '<div class="cl-hint">轮廓取自<b>选中的草图</b>（没选就用当前基准面全部）· 点封闭区域内部可整组选中（左侧「多选」可再加一组）· 改草图后特征自动重建</div>' +
     '<div class="cl-row"><span>起点</span><input id="fStart" type="number" step="1" value="' + f.start + '"></div>' +
@@ -16206,15 +16780,16 @@ function renderInspector() {
     '<div class="cl-row"><button class="cl-btn" id="bFillet">棱边圆角</button></div>' +
     '<div class="cl-hint">先用「选择」工具点一条棱边。</div>' +
     '<div class="cl-row"><span>孔心U/V</span><input id="hX" type="number" value="' + h.x + '"><input id="hY" type="number" value="' + h.y + '"></div>' +
-    '<div class="cl-row"><span>直径</span><input id="hD" type="number" value="' + h.d + '"></div>' +
-    '<div class="cl-row"><span>深度</span><input id="hDep" type="number" value="' + h.depth + '"></div>' +
-    '<div class="cl-row"><select id="hType">' +
+    '<div class="cl-row"><span>直径</span><input id="hD" type="number" step="0.5" value="' + h.d + '"></div>' +
+    '<div class="cl-row"><span>深度</span><input id="hDep" type="number" step="0.5" value="' + h.depth + '"' + (h.through ? " disabled" : "") + '></div>' +
+    '<label class="cl-dlg-chk"><input type="checkbox" id="hThru"' + (h.through ? " checked" : "") + '> 通孔（钻穿，忽略深度）</label>' +
+    '<div class="cl-row"><span>类型</span><select id="hType">' +
       [["normal", "常规孔"], ["counterbore", "沉孔"], ["countersink", "沉头孔"]].map(function (o) {
         return '<option value="' + o[0] + '"' + (h.type === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
       }).join("") + "</select></div>" +
     '<div class="cl-row"><span>沉孔径</span><input id="hCbD" type="number" value="' + h.cbD + '"><span>深</span><input id="hCbDep" type="number" value="' + h.cbDepth + '"></div>' +
     '<div class="cl-row"><button class="cl-btn teal" id="bHole">按坐标打孔</button></div>' +
-    '<div class="cl-hint">三角数 ' + (S.mesh ? S.mesh.geometry.userData.tris : 0) + (S.solid ? " · 实体已就绪" : " · 尚无实体") + "</div></div>";
+    '<div class="cl-hint">v33.82：孔轴从基准面指向<b>材料内部</b>，深度从表面起算；要打斜孔/曲面孔用左侧「点选打孔」。三角数 ' + (S.mesh ? S.mesh.geometry.userData.tris : 0) + (S.solid ? " · 实体已就绪" : " · 尚无实体") + "</div></div>";
 
   inspector.innerHTML = html;
   Object.keys(S.secOpen).forEach(function (k) {
@@ -16243,6 +16818,15 @@ rail.addEventListener("click", function (ev) {
 });
 /* v33.43：图形画法药丸 —— 点当前画法展开其它选项（折叠效果） */
 $("clGridChip").addEventListener("click", toggleGrid);
+/* v33.82：动作捕捉开关（网格开关上面那颗） */
+$("clInferChip").addEventListener("click", function () {
+  S.infer = !S.infer;
+  this.classList.toggle("on", S.infer);
+  this.textContent = S.infer ? "捕捉 开" : "捕捉 关";
+  S.inferGuide = null; hideSnap(); refreshDyn();
+  toast(S.infer ? "动作捕捉已开 · 直线自动识别水平/垂直/相切/⊥/平行/等长，圆识别等半径"
+    : "动作捕捉已关 · 只保留端点/中点/圆心/轮廓/网格吸附");
+});
 $("clModeBtn").addEventListener("click", function () {
   $("clModeMenu").hidden = !$("clModeMenu").hidden;
 });
@@ -16341,7 +16925,8 @@ function syncGridChip() {
 function doClear() {
   clearTimeout(S.rebuildTimer); S.rebuildTimer=0;
   cadAutoKey="cad-"+Date.now().toString(36)+Math.random().toString(36).slice(2,8); cadSavedGeometry="";
-  S.entities = []; S.features = []; S.solid = null; S.pickedEdge = null; S.pickedEdges = [];
+  S.drag = null;
+  S.entities = []; S.features = []; S.constraints = []; S.constraintSeq = 1; S.constraintError = ""; S.solid = null; S.pickedEdge = null; S.pickedEdges = [];
   S.planes = basePlanes(); S.planeId = "front";
   S.history.length = 0; S.future.length = 0;
   cancelDraw();
@@ -16371,17 +16956,20 @@ inspector.addEventListener("click", function (ev) {
     toast("已切换到「" + plane().name + "」· 该面草图 " + S.entities.filter(function (e) { return e.pl === id; }).length + " 个");
     return;
   }
+  if ((id = upAttr(t, "data-constraint"))) { addConstraint(id.val); return; }
+  if ((id = upAttr(t, "data-remove-constraint"))) { removeConstraint(id.val); return; }
+  if ((id = upAttr(t, "data-del"))) {
+    if (!S.sketchOn) { toast("请先开启草图绘制"); return; }
+    id = id.val;
+    snapshot(); S.entities = S.entities.filter(function (e) { return e.id !== id; });
+    S.regionSel = []; markDirty(); refreshAll(); return;
+  }
   if ((id = upAttr(t, "data-ent"))) {
     id = id.val;
-    S.entities.forEach(function (e) { e.sel = e.id === id; }); refreshAll();
+    S.entities.forEach(function (e) { if (S.multi) { if (e.id === id) e.sel = !e.sel; } else e.sel = e.id === id; }); refreshAll();
     var cur = S.entities.filter(function (e) { return e.id === id; })[0];
     if (cur) toast("已选中 " + TOOL_NAME[cur.kind] + " · 右侧可改尺寸，选中后可直接拉伸");
     return;
-  }
-  if ((id = upAttr(t, "data-del"))) {
-    id = id.val;
-    snapshot(); S.entities = S.entities.filter(function (e) { return e.id !== id; });
-    refreshAll(); markDirty(); return;
   }
   switch (t.id) {
     case "pAdd": {
@@ -16397,11 +16985,12 @@ inspector.addEventListener("click", function (ev) {
       else openPatternDlg(S.tool === "circular" ? "circular" : "linear");
       break;
     }
-    case "bFillet": fillet(num($("filR").value, 2)); break;
+    case "bFillet": fillet($("filR").value); break;
     case "bHole": {
       var hcfg = {
         x: num($("hX").value, 0), y: num($("hY").value, 0), d: num($("hD").value, 6),
-        depth: num($("hDep").value, 12), type: $("hType").value,
+        depth: num($("hDep").value, 0), through: !!($("hThru") && $("hThru").checked),
+        type: $("hType").value,
         cbD: num($("hCbD").value, 10), cbDepth: num($("hCbDep").value, 4), csAngle: 90
       };
       S.hole = hcfg; drillHole(hcfg); break;
@@ -16420,11 +17009,12 @@ inspector.addEventListener("change", function (ev) {
   if (t.id === "fAxis") { S.feature.axis = t.value; return; }
   if (t.id === "fAng") { S.feature.angle = num(t.value, 360); return; }
   if (t.id === "fPartial") { S.feature.partial = !!t.checked; return; }
+  if (t.id === "hThru") { S.hole.through = !!t.checked; renderInspector(); return; }
   if (t.id === "vDim") { S.dims = !!t.checked; updateLabels(); return; }
   if (t.id === "vGrid") { S.grid = !!t.checked; if (S.sketchOn) S.gridPref = S.grid; else S.gridModel = S.grid; updateSketch3D(); updateLabels(); syncGridChip(); return; }
   if (t.getAttribute && t.getAttribute("data-dim") && sel.length === 1) {
     if (!S.sketchOn) { toast("草图已锁定 · 点底部「草图绘制」继续编辑"); return; }
-    snapshot(); applyDim(sel[0], t.getAttribute("data-dim"), num(t.value, 1)); return;
+    applyDim(sel[0], t.getAttribute("data-dim"), Number(t.value)); return;
   }
 });
 function npType() { var e = $("pType"); return e ? e.value : S.newPlane.type; }
@@ -16439,7 +17029,21 @@ window.addEventListener("resize", function () {
 var cadAutoKey = "cad-"+Date.now().toString(36)+Math.random().toString(36).slice(2,8), cadSavedGeometry = "", cadSavedModelId = null;
 function cadRecordState(){
   return {planes:copyObj(S.planes),entities:S.entities.map(function(e){ return {id:e.id,kind:e.kind,def:copyObj(e.def),pl:e.pl}; }),
-    features:copyObj(S.features),seq:S.seq,planeId:S.planeId};
+    features:copyObj(S.features),seq:S.seq,planeId:S.planeId,constraints:copyObj(S.constraints),constraintSeq:S.constraintSeq};
+}
+function loadSketchData(d) {
+  clearTimeout(S.rebuildTimer); S.rebuildTimer = 0;
+  S.drag = null;
+  S.planes = copyObj(d.planes || basePlanes()); if (!S.planes.length) S.planes = basePlanes();
+  S.entities = copyObj(d.entities || []); S.features = copyObj(d.features || []);
+  S.constraints = copyObj(d.constraints || []); S.constraintSeq = d.constraintSeq || 1;
+  S.seq = d.seq || 1;
+  S.entities.forEach(function (e) { S.seq = Math.max(S.seq, (parseInt(String(e.id).slice(1), 10) || 0) + 1); });
+  S.constraints.forEach(function (c) { S.constraintSeq = Math.max(S.constraintSeq, (parseInt(String(c.id).slice(1), 10) || 0) + 1); });
+  S.planeId = S.planes.some(function (p) { return p.id === d.planeId; }) ? d.planeId : S.planes[0].id;
+  S.regionSel = [];
+  if (!solveConstraints()) { toast("恢复失败：" + S.constraintError); return false; }
+  return true;
 }
 function cadAutoSave(){
   try{
@@ -16467,7 +17071,7 @@ function open() {
   var home = $("home"); if (home) home.hidden = true;
   if(window.ConeLabSettings && window.ConeLabSettings.sync) window.ConeLabSettings.sync();
   if (!S.planes.length) S.planes = basePlanes();
-  S.planeId = S.planes[0].id;
+  if (!S.planes.some(function (p) { return p.id === S.planeId; })) S.planeId = S.planes[0].id;
   setTool("select"); syncInsp();
   ensure3D(); resizeView();
   facePlane();
@@ -16500,14 +17104,11 @@ window.CADLab = {
   autoSave: cadAutoSave,
   recordState: cadRecordState,
   restoreRecord: function(d){
-    clearTimeout(S.rebuildTimer); S.rebuildTimer=0;
-    S.planes=copyObj(d.planes || basePlanes()); if(!S.planes.length) S.planes=basePlanes();
-    S.entities=copyObj(d.entities || []); S.seq=d.seq || 1;
-    S.entities.forEach(function(e){ S.seq=Math.max(S.seq,(parseInt(String(e.id).slice(1),10)||0)+1); resample(e); });
-    S.features=copyObj(d.features || []); S.planeId=d.planeId || S.planes[0].id;
-    S.history=[]; S.future=[]; S.solid=null;
+    var pre = captureState();
+    if (!loadSketchData(d)) { var error = S.constraintError; restore(pre); S.constraintError = error; toast("恢复失败：" + error); return false; }
+    S.history=[]; S.future=[]; S.solid=null; cancelDraw();
     cadAutoKey="cad-"+Date.now().toString(36)+Math.random().toString(36).slice(2,8); cadSavedGeometry="";
-    open(); rebuildFeatures(); rebuild3D(); refreshAll();
+    open(); rebuildFeatures(); rebuild3D(); facePlane(); refreshAll(); return true;
   },
   isOpen: function () { return S.active; },
   state: function () {
@@ -16518,7 +17119,8 @@ window.CADLab = {
       entitiesAll: S.entities.length,
       tris: S.mesh ? S.mesh.geometry.userData.tris : 0,
       solid: !!S.solid, dims: S.dims, grid: S.grid, sketchOn: S.sketchOn, gridPref: S.gridPref, gridModel: S.gridModel,
-      multi: S.multi,
+      multi: S.multi, constraints: S.constraints.length, constraintError: S.constraintError,
+      infer: S.infer, drill: S.dlg ? S.dlg.kind : null,
       features: S.features.length, feature: copyObj(S.feature),
       dlg: S.dlg ? S.dlg.kind : null,
       entitiesSel: selectedEntities().length
@@ -16542,6 +17144,12 @@ window.CADLab = {
     S.entities.forEach(function (e) { e.sel = ids.indexOf(e.id) >= 0 || ids.indexOf(e.kind) >= 0; });
     refreshAll(); return selectedEntities().length;
   },
+  dimension: function (id, key, value) { return applyDim(constraintEntity(id), key, Number(value)); },
+  constrain: addConstraint,
+  constraints: function () { return copyObj(S.constraints); },
+  removeConstraint: removeConstraint,
+  move: moveConstrainedEntity,
+  undo: undo, redo: redo,
   pattern: function (kind, cfg) { return applyPattern(kind, cfg); },
   patternDlg: function (kind) { openPatternDlg(kind === "circular" ? "circular" : "linear"); return S.patPreview ? S.patPreview.length : 0; },
   mirror: function (kind, cfg) {
@@ -16581,12 +17189,39 @@ window.CADLab = {
   },
   clear: function () { doClear(); },
   sketch: function (on) { setSketch(on !== false); return S.sketchOn; },
-  fillet: function (r) { fillet(num(r, 2)); return !!S.solid; },
+  fillet: function (r) { return fillet(r); },
   hole: function (o) {
     o = o || {};
     var h = { x: num(o.x, 0), y: num(o.y, 0), d: num(o.d, 6), depth: num(o.depth, 12),
-              type: o.type || "normal", cbD: num(o.cbD, 10), cbDepth: num(o.cbDepth, 4), csAngle: 90 };
-    drillHole(h); return !!S.solid;
+              through: !!o.through, dirSign: num(o.dirSign, 0), type: o.type || "normal",
+              cbD: num(o.cbD, 10), cbDepth: num(o.cbDepth, 4), csAngle: num(o.csAngle, 90) };
+    return drillHole(h);                 // v33.82：返回真实结果（旧版恒为 !!S.solid）
+  },
+  /* v33.82：世界坐标/法向打孔（点选打孔的 API 版；normal = 表面外法向，自动朝材料内钻） */
+  holeAt: function (o) {
+    o = o || {};
+    var p = V3(o.point || [0, 0, 0]);
+    var nrm = V3(o.normal || [0, 0, -1]).normalize();
+    var dir = nrm.clone().negate();
+    var u = Math.abs(dir.z) < 0.9 ? new CL_T.Vector3(0, 0, 1) : new CL_T.Vector3(1, 0, 0);
+    u.addScaledVector(dir, -u.dot(dir)); u.normalize();
+    var v = new CL_T.Vector3().crossVectors(dir, u).normalize();
+    var pl = { id: "dh", name: "孔轴基准面", tag: "点选", type: "face",
+      origin: [p.x, p.y, p.z], u: [u.x, u.y, u.z], v: [v.x, v.y, v.z], n: [dir.x, dir.y, dir.z], color: "#e39743" };
+    return drillHole({ x: num(o.x, 0), y: num(o.y, 0), d: num(o.d, 6), depth: num(o.depth, 12),
+      through: !!o.through, type: o.type || "normal", cbD: num(o.cbD, 10),
+      cbDepth: num(o.cbDepth, 4), csAngle: num(o.csAngle, 90), dirSign: 1 }, pl);
+  },
+  /* 屏幕坐标点选打孔（弹卡片）：给无头测试用 */
+  drillAtScreen: function (cx, cy) {
+    var hit = pickFaceAt(cx, cy);
+    if (!hit) return false;
+    beginDrillAt(hit);
+    return true;
+  },
+  drill: function () {
+    return { open: !!($("clDlg") && !$("clDlg").hidden), pending: !!S.drill,
+      cfg: copyObj(S.drillCfg), span: S.drillSpan };
   },
   pickFace: function (cx, cy) {
     var h = pickFaceAt(cx, cy);
@@ -16599,6 +17234,9 @@ window.CADLab = {
       zoom: S.cam3 ? S.cam3.zoom : null,
       frustum: S.cam3 ? [S.cam3.left, S.cam3.right, S.cam3.top, S.cam3.bottom] : null,
       mesh: !!S.mesh,
+      preview: !!(S.preview && S.preview.pts && S.preview.pts.length),
+      inferGuide: !!S.inferGuide,
+      dynKids: S.dynGroup ? S.dynGroup.children.length : -1,
       edges: S.edges ? S.edges.geometry.getAttribute("position").count / 2 : 0,
       enabled: S.ctrl3 ? S.ctrl3.enabled : null,
       touches: S.ctrl3 ? { one: S.ctrl3.touches.ONE, two: S.ctrl3.touches.TWO } : null,
@@ -16606,12 +17244,13 @@ window.CADLab = {
     };
   },
   captureGeometry: function () { return S.solid ? csgGeom(S.solid) : null; },   // v33.61：给自建模型保存/测试用
-  save: function () { return { planes: copyObj(S.planes), entities: copyObj(S.entities), features: copyObj(S.features), solid: S.solid ? S.solid.clone() : null }; },
+  save: function () { flushRebuild(); var d = cadRecordState(); d.solid = S.solid ? S.solid.clone() : null; return d; },
   load: function (d) {
-    snapshot(); S.planes = copyObj(d.planes); S.planeId = S.planes[0].id;
-    S.entities = copyObj(d.entities); S.features = d.features ? copyObj(d.features) : [];
+    var pre = captureState();
+    if (!loadSketchData(d)) { var error = S.constraintError; restore(pre); S.constraintError = error; toast("恢复失败：" + error); return false; }
     S.solid = d.solid ? d.solid.clone() : null;
-    rebuild3D(); refreshAll();
+    if (S.features.length) rebuildFeatures();
+    pushState(pre); rebuild3D(); refreshAll(); return true;
   }
 };
 
