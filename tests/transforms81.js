@@ -306,7 +306,8 @@ test("HTML 换行风格符合所在布局（工作区 CRLF / 仓库 LF）", () =
   const crlf = (s.match(/\r\n/g) || []).length;
   const lf = (s.match(/\n/g) || []).length;
   if (/[\\/]src[\\/]index\.html$/.test(htmlPath)) {
-    assert.strictEqual(crlf, 0, "仓库版应为纯 LF");
+    /* 仓库 core.autocrlf=true：索引里是 LF，checkout 出来可能是 CRLF —— 只要求风格统一 */
+    assert(crlf === 0 || crlf === lf, "仓库版换行必须统一（纯 LF 或纯 CRLF，不能混杂）");
   } else {
     assert.strictEqual(lf, crlf, "工作区应为纯 CRLF（出现裸 LF 说明被换行转换过）");
     assert(crlf > 1000, "CRLF 行数异常");
