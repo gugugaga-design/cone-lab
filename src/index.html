@@ -16474,6 +16474,14 @@ function holeLoopAt(ls, x, y, slack) {
   }
   return bd <= num(slack, 0.8) ? best : null;
 }
+/* 草图上某实体当前的折线点：**优先用现成的 e.pts** —— 实体本来就是拿 pts 建出来的
+   （`loopsFromList` 读的就是 e.pts），孔跟着同一份数据走才能和当前实体严格一致；
+   只有 pts 为空才 resample 兜底（改尺寸/拖动/解约束都会自己 resample，见 L12667）。 */
+function holeEntityPts(e) {
+  if (!e) return [];
+  if (e.pts && e.pts.length) return e.pts;
+  return resample(e) || [];
+}
 /* 侧壁：在该特征的草图实体里找离 (x,y) 最近的那一段（返回实体 id + 段号 + 段内比例） */
 function holeWallEdgeOf(bt, x, y) {
   var ids = bt.ids || [], i, j, best = null;
@@ -16482,7 +16490,7 @@ function holeWallEdgeOf(bt, x, y) {
     for (j = 0; j < S.entities.length; j++)
       if (S.entities[j].id === ids[i] && S.entities[j].pl === bt.pl.id) { e = S.entities[j]; break; }
     if (!e) continue;
-    var pts = resample(e);
+    var pts = holeEntityPts(e);
     if (!pts || pts.length < 2) continue;
     var nseg = e.closed ? pts.length : pts.length - 1;
     for (j = 0; j < nseg; j++) {
@@ -16555,7 +16563,7 @@ function holeAttPlane(ft) {
   for (i = 0; i < S.entities.length; i++)
     if (S.entities[i].id === att.eid && S.entities[i].pl === pl.id) { e = S.entities[i]; break; }
   if (!e) return null;
-  var pts = resample(e);
+  var pts = holeEntityPts(e);
   if (!pts || pts.length < 2) return null;
   var nseg = e.closed ? pts.length : pts.length - 1;
   var ei = Math.max(0, Math.min(nseg - 1, att.ei | 0));
