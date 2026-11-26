@@ -33,6 +33,7 @@ const SUITES = [
   ["tests/transforms81.js","阵列镜像保形/槽孔吸附"],
   ["tests/fillet81.js","圆角失败回滚/有效多选"],
   ["tests/drill82.js", "打孔几何/点选打孔/动作捕捉"],
+  ["tests/drill83.js", "孔的面引用(端面/侧壁+UV)"],
   ["tests/verify.js",   "独立 harness #1"],
   ["tests/test3/regions.js", "独立 harness #2"],
 ];

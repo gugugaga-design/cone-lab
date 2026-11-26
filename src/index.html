@@ -15102,6 +15102,7 @@ function featureSketchList(ft) {
 }
 function rebuildFeatures() {
   var solid = null, stale = 0, loopMemo = {}, filletChains = [];
+  holeLoopCacheReset();             /* v33.83：孔的面引用要按"本次重建"的草图重新解析 */
   /* 区域划分是 O(段数²)，同一基准面在一次重建里只算一次 */
   function planeLoopsCached(plId) {
     if (!loopMemo[plId]) loopMemo[plId] = loopsFromList(collectSketch(false, plId));
@@ -15138,7 +15139,9 @@ function rebuildFeatures() {
         else if (ft.bool === "cut") solid = solid.subtract(c);
         else solid = solid.union(c);
       } else if (ft.t === "hole") {
-        if (solid) solid = solid.subtract(holeCSGOn(ft.pl, ft.cfg, solid));
+        /* v33.83：孔优先按「面引用 + UV」重新定位 —— 草图/厚度一改，孔跟着面走；
+           解析不出来（挂在旋转体/圆角面上，或老记录没有 att）就用存的世界坐标快照。 */
+        if (solid) solid = solid.subtract(holeCSGOn(holeAttPlane(ft) || ft.pl, ft.cfg, solid));
       } else if (ft.t === "mirror") {
         /* v33.47 特征镜像：把「到此为止」的实体按镜像面翻一份再合并 */
         if (solid) {
@@ -16357,28 +16360,262 @@ function holeCSGOn(pl, cfg, solid) {
   }
   return c;
 }
-function drillHole(cfg, plOverride) {
+function drillHole(cfg, plOverride, att) {
   if (!S.solid) { toast("请先生成一个实体"); return false; }
   var c = copyObj(cfg || {});
   if (c.through) c.depth = 0;
   if (!(num(c.d, 0) > 0.1)) { toast("孔径须大于 0.1mm"); return false; }
   if (!c.through && !(num(c.depth, 0) > 0.05)) { toast("深度须大于 0，或勾选「通孔」"); return false; }
+  var pl0 = copyObj(plOverride || plane());
+  /* v33.83：att === undefined 表示"调用方没算过附着"（面板打孔/API）→ 这里按落点自己找面；
+     att === null 表示调用方明确要世界坐标快照（点选打孔解析失败时也是这样）。 */
+  if (att === undefined) {
+    try {
+      var P0 = toWorldOn(pl0, num(c.x, 0), num(c.y, 0), 0);
+      var a0 = holeAttachFromHit(P0, V3(pl0.n).clone().normalize(), num(c.x, 0), num(c.y, 0));
+      att = (a0 && holeAttCheck(a0, c, P0)) ? a0 : null;
+    } catch (e0) { att = null; }
+  }
   var pre = captureState();
-  var ft = { t: "hole", cfg: c, pl: copyObj(plOverride || plane()) };
+  var ft = { t: "hole", cfg: c, pl: pl0 };
+  if (att) ft.att = att;
   S.features.push(ft);
   rebuildFeatures();
   if (ft.error) { S.features.pop(); rebuildFeatures(); toast(ft.error); return false; }
   pushState(pre);
   toast((c.through ? "通孔" : "盲孔 " + (+c.depth.toFixed(2)) + "mm") + " · Φ" + (+c.d.toFixed(2)) +
     (c.type === "counterbore" ? " + 沉孔 Φ" + c.cbD : c.type === "countersink" ? " + 沉头 " + c.csAngle + "°" : "") +
-    " 已打出");
+    " 已打出" + (att ? " · 挂" + holeAttLabel(att) + "（改草图跟着面走）" : ""));
   return true;
 }
 
 /* --------------------------------------------------------------------------
- * 10.2 点选打孔（v33.82）
+ * 10.1b 孔的「面引用 + UV」（v33.83）
+ * --------------------------------------------------------------------------
+ * 用户：孔锚在世界坐标上 —— 改草图让实体变形后孔的位置不跟着面走。
+ * 现在孔除了存一条世界坐标快照 `pl`（老记录 / 兜底 / 卡片里显示孔轴），
+ * 还存一份**面引用** `ft.att`：
+ *   · 端面：{ k:"cap", fi:<造料拉伸特征下标>, side:±1, u, v }
+ *           (u,v) = 落点在**该特征剖面包围盒中心**下的平面内坐标（草图整体平移也跟得上），
+ *           side  +1 = 局部 z1 端面（= 拉伸终点那侧），-1 = z0 端面。
+ *   · 侧壁：{ k:"wall", fi, eid:<草图实体 id>, ei:<第几段>, s:段内比例, tz:厚度比例 }
+ *           侧壁是草图边界扫出来的，所以按"草图实体 + 参数"存，草图改了壁走孔也走；
+ *           壁的法向每次按**当前**几何重算（顶点法向：相邻两段外法向取平均，圆上正好是径向）。
+ * 每次重建用**当前**几何把它换算回世界坐标（holeAttPlane）→ 草图改了 / 厚度改了，
+ * 孔的位置都跟着面；孔轴方向与"通不通"本来就在 holeDirOn / holeCSGOn 里每次重算。
+ * 解析不出来（旋转体、圆角面、老记录没有 att）→ 退回世界坐标快照，行为与 v33.82 一致。
+ * ★ 存盘口径：att 是纯数据（数字 + 字符串），copyObj/JSON 原样带过，撤销/记录/导出都继承。
+ * ------------------------------------------------------------------------ */
+var _holeLoopMemo = null;
+function holeLoopCacheReset() { _holeLoopMemo = null; }
+/* 点 P 在基准面 pl 下的局部坐标（u/v/n 归一化，防拾取面四舍五入后非单位） */
+function holeLocalOn(pl, P) {
+  var u = V3(pl.u).normalize(), v = V3(pl.v).normalize(), n = V3(pl.n).normalize();
+  var d = P.clone().sub(V3(pl.origin));
+  return { x: d.dot(u), y: d.dot(v), z: d.dot(n), u: u, v: v, n: n };
+}
+/* 拉伸特征当前的 z 窗口（与 extrudeLoops 的 z0/z1 口径完全一致） */
+function holeExtSpan(bt) {
+  var p = (bt && bt.p) || {}, dir = num(p.dir, 1);
+  var s0 = num(p.start, 0), s1 = num(p.end, 10);
+  var z0 = dir >= 0 ? s0 : -s1, z1 = dir >= 0 ? s1 : -s0;
+  return { z0: z0, z1: z1, ok: z1 - z0 > 0.02 };
+}
+/* 特征"当前"剖面环：与 rebuildFeatures 取轮廓的口径一致（区域优先，其次全部草图），
+   同一次重建里只算一次（loopsFromList 是 O(段数²)）。 */
+function featureLoopsNow(bt) {
+  if (!bt || !bt.pl) return [];
+  if (!_holeLoopMemo) _holeLoopMemo = {};
+  var key = S.features.indexOf(bt);
+  if (_holeLoopMemo[key]) return _holeLoopMemo[key];
+  var out = [];
+  try {
+    if (bt.regions && bt.regions.length) {
+      var pool = loopsFromList(collectSketch(false, bt.pl.id)), used = [];
+      bt.regions.forEach(function (r) {
+        var live = matchLiveRegion(r, pool, used);
+        if (live) used.push(live);
+        out.push(live || { pts: copyObj(r.pts), area: r.area, ids: (r.ids || []).slice(), holes: copyObj(r.holes || []) });
+      });
+    } else out = loopsFromList(featureSketchList(bt));
+  } catch (e) { out = []; }
+  _holeLoopMemo[key] = out;
+  return out;
+}
+function holeLoopIn(loop, x, y) {
+  if (!loop || !loop.pts || loop.pts.length < 3) return false;
+  if (!pointInPoly(point(x, y), loop.pts)) return false;
+  var hs = loop.holes || [], i;
+  for (i = 0; i < hs.length; i++) if (hs[i] && hs[i].pts && hs[i].pts.length > 2 && pointInPoly(point(x, y), hs[i].pts)) return false;
+  return true;
+}
+/* 这组环的总包围盒（端面锚点的参考中心）。草图整体平移/对称缩放时它跟着走。 */
+function holeLoopsBox(ls) {
+  var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, any = false;
+  (ls || []).forEach(function (l) {
+    (l.pts || []).forEach(function (p) {
+      if (!p || !isFinite(p.x) || !isFinite(p.y)) return;
+      any = true;
+      if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x;
+      if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y;
+    });
+  });
+  if (!any) return null;
+  return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, x0: x0, y0: y0, x1: x1, y1: y1 };
+}
+function holeLoopAt(ls, x, y, slack) {
+  var i, best = null, bd = 1e9;
+  for (i = 0; i < ls.length; i++) if (holeLoopIn(ls[i], x, y)) return ls[i];
+  for (i = 0; i < ls.length; i++) {          /* 点在边界外侧一点点（CSG 收缩/圆整）→ 取最近的环 */
+    var b = holeLoopsBox([ls[i]]);
+    if (!b) continue;
+    var d = Math.max(0, b.x0 - x, x - b.x1, b.y0 - y, y - b.y1);
+    if (d < bd) { bd = d; best = ls[i]; }
+  }
+  return bd <= num(slack, 0.8) ? best : null;
+}
+/* 侧壁：在该特征的草图实体里找离 (x,y) 最近的那一段（返回实体 id + 段号 + 段内比例） */
+function holeWallEdgeOf(bt, x, y) {
+  var ids = bt.ids || [], i, j, best = null;
+  for (i = 0; i < ids.length; i++) {
+    var e = null;
+    for (j = 0; j < S.entities.length; j++)
+      if (S.entities[j].id === ids[i] && S.entities[j].pl === bt.pl.id) { e = S.entities[j]; break; }
+    if (!e) continue;
+    var pts = resample(e);
+    if (!pts || pts.length < 2) continue;
+    var nseg = e.closed ? pts.length : pts.length - 1;
+    for (j = 0; j < nseg; j++) {
+      var a = pts[j], b = pts[(j + 1) % pts.length];
+      var dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+      if (l2 < 1e-9) continue;
+      var t = ((x - a.x) * dx + (y - a.y) * dy) / l2;
+      if (t < -0.02 || t > 1.02) continue;
+      var tc = Math.max(0, Math.min(1, t));
+      var px = a.x + dx * tc, py = a.y + dy * tc, d = Math.hypot(x - px, y - py);
+      if (!best || d < best.d)
+        best = { d: d, eid: e.id, ei: j, s: tc, px: px, py: py, tx: dx / Math.sqrt(l2), ty: dy / Math.sqrt(l2) };
+    }
+  }
+  return best;
+}
+/* 落点 P（表面外法向 N）挂在哪个造料拉伸的哪张面上 → att；挂不上返回 null */
+function holeAttachFromHit(P, N, offX, offY) {
+  holeLoopCacheReset();
+  offX = num(offX, 0); offY = num(offY, 0);
+  var np = N.clone().normalize(), i;
+  for (i = S.features.length - 1; i >= 0; i--) {     /* 后面的特征在上面，先试 */
+    var bt = S.features[i];
+    if (!bt || bt.t !== "ext" || bt.bool === "cut" || !bt.pl || !bt.pl.origin) continue;
+    var sp = holeExtSpan(bt); if (!sp.ok) continue;
+    var q = holeLocalOn(bt.pl, P);
+    var qx = q.x - offX, qy = q.y - offY;            /* 锚点不含 U/V 偏移（重建时会再加回去） */
+    var par = Math.abs(q.n.dot(np));                 /* 1 = 钉在端面上（法向 ⟂ 基准面） */
+    if (par > 0.985) {
+      var side = Math.abs(q.z - sp.z1) <= 0.4 ? 1 : (Math.abs(q.z - sp.z0) <= 0.4 ? -1 : 0);
+      if (!side) continue;
+      var ls = featureLoopsNow(bt);
+      if (!holeLoopAt(ls, qx, qy, 0.8)) continue;    /* 点得真的落在这个特征的剖面里 */
+      var bx = holeLoopsBox(ls);
+      if (!bx) continue;
+      return { k: "cap", fi: i, side: side, u: qx - bx.cx, v: qy - bx.cy };
+    }
+    if (par < 0.18) {
+      if (q.z < sp.z0 - 0.4 || q.z > sp.z1 + 0.4) continue;
+      var w = holeWallEdgeOf(bt, qx, qy);
+      if (!w || w.d > 0.5) continue;
+      return { k: "wall", fi: i, eid: w.eid, ei: w.ei, s: w.s,
+        tz: Math.max(0, Math.min(1, (q.z - sp.z0) / (sp.z1 - sp.z0))) };
+    }
+  }
+  return null;
+}
+/* 把 att 换算成**当前**的世界坐标孔轴平面；解析不出来返回 null（调用方退回世界快照） */
+function holeAttPlane(ft) {
+  var att = ft && ft.att;
+  if (!att || (att.k !== "cap" && att.k !== "wall")) return null;
+  var bt = S.features[att.fi];
+  if (!bt || bt.t !== "ext" || bt.bool === "cut" || !bt.pl || !bt.pl.origin) return null;
+  var sp = holeExtSpan(bt); if (!sp.ok) return null;
+  var pl = bt.pl, cfg = ft.cfg || {};
+  /* ★ 注意：这里**不加** cfg.x/cfg.y —— holeCSGOn 会按 toWorldOn(pl, cfg.x, cfg.y, 0) 再加一次，
+     而 att 里的 u/v 是"不含卡片偏移"的锚点；两边都加就双算（孔会整体跑一个偏移量）。 */
+  var o;
+  if (att.k === "cap") {
+    var bx = holeLoopsBox(featureLoopsNow(bt));
+    if (!bx) return null;
+    var z = att.side > 0 ? sp.z1 : sp.z0;
+    o = toWorldOn(pl, bx.cx + num(att.u, 0), bx.cy + num(att.v, 0), z);
+    /* ★ 返回的 n 指向**材料内部**（与 v33.82 存的孔轴快照同一口径）：
+       这样 holeDirOn 的探侧结果与旧路径逐位一致，打出来的孔几何不会因"换了个表示"而抖一位。 */
+    var nn = V3(pl.n).clone().normalize().multiplyScalar(att.side > 0 ? -1 : 1);
+    return { origin: [o.x, o.y, o.z], u: pl.u.slice(), v: pl.v.slice(), n: [nn.x, nn.y, nn.z] };
+  }
+  var e = null, i;
+  for (i = 0; i < S.entities.length; i++)
+    if (S.entities[i].id === att.eid && S.entities[i].pl === pl.id) { e = S.entities[i]; break; }
+  if (!e) return null;
+  var pts = resample(e);
+  if (!pts || pts.length < 2) return null;
+  var nseg = e.closed ? pts.length : pts.length - 1;
+  var ei = Math.max(0, Math.min(nseg - 1, att.ei | 0));
+  var a = pts[ei], b = pts[(ei + 1) % pts.length];
+  var dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy);
+  if (!(l > 1e-6)) return null;
+  var s = Math.max(0, Math.min(1, num(att.s, 0.5)));
+  var px = a.x + dx * s, py = a.y + dy * s;
+  var edgeOf = function (k) {          /* 第 k 段的单位方向（闭合环自动回绕） */
+    k = ((k % nseg) + nseg) % nseg;
+    var p0 = pts[k], q0 = pts[(k + 1) % pts.length];
+    var dx0 = q0.x - p0.x, dy0 = q0.y - p0.y, l0 = Math.hypot(dx0, dy0);
+    if (!(l0 > 1e-9)) return null;
+    return { x: dx0 / l0, y: dy0 / l0 };
+  };
+  var d0 = edgeOf(ei), dPrev = edgeOf(ei - 1), dNext = edgeOf(ei + 1);
+  if (!d0) return null;
+  /* 2D 外法向 = (dy,-dx)（背离材料的那一侧；外轮廓逆时针、孔轮廓顺时针都成立）。
+     顶点处取相邻两段外法向的平均 —— 64 边形圆这样得到的顶点法向**正好是径向**，
+     用单段法向会偏半个分度（2.8°），8mm 深就横向漂 0.4mm（回归里当场抓到了）。 */
+  var nA = { x: d0.y + (dPrev ? dPrev.y : d0.y), y: -(d0.x + (dPrev ? dPrev.x : d0.x)) };
+  var nB = { x: d0.y + (dNext ? dNext.y : d0.y), y: -(d0.x + (dNext ? dNext.x : d0.x)) };
+  var nx2 = nA.x * (1 - s) + nB.x * s, ny2 = nA.y * (1 - s) + nB.y * s;
+  var nl = Math.hypot(nx2, ny2);
+  if (!(nl > 1e-9)) { nx2 = d0.y; ny2 = -d0.x; nl = 1; }
+  nx2 /= nl; ny2 /= nl;
+  var z2 = sp.z0 + (sp.z1 - sp.z0) * Math.max(0, Math.min(1, num(att.tz, 0.5)));
+  o = toWorldOn(pl, px, py, z2);
+  /* 外法向取反 → 指向材料内部（与端面分支同一口径） */
+  var nw = V3(pl.u).normalize().multiplyScalar(-nx2).add(V3(pl.v).normalize().multiplyScalar(-ny2)).normalize();
+  return { origin: [o.x, o.y, o.z], u: pl.u.slice(), v: pl.v.slice(), n: [nw.x, nw.y, nw.z] };
+}
+/* 自检：att 立刻换算出来的点必须与打孔那一刻的落点重合（保证"刚打完的孔"不会自己挪位） */
+function holeAttCheck(att, cfg, P) {
+  if (!att) return false;
+  cfg = cfg || {};
+  var rp = holeAttPlane({ att: att, cfg: cfg });
+  if (!rp) return false;
+  var o = V3(rp.origin)
+    .addScaledVector(V3(rp.u).normalize(), num(cfg.x, 0))
+    .addScaledVector(V3(rp.v).normalize(), num(cfg.y, 0));
+  return o.distanceTo(P) < 0.05;
+}
+/* att 当前的世界落点（含卡片 U/V 偏移）—— 给预览/调试用 */
+function holeAttPoint(ft) {
+  var rp = holeAttPlane(ft);
+  if (!rp) return null;
+  var c = (ft && ft.cfg) || {};
+  return V3(rp.origin)
+    .addScaledVector(V3(rp.u).normalize(), num(c.x, 0))
+    .addScaledVector(V3(rp.v).normalize(), num(c.y, 0));
+}
+function holeAttLabel(att) {
+  return !att ? "" : (att.k === "cap" ? "端面" : att.k === "wall" ? "侧壁" : "");
+}
+
+/* --------------------------------------------------------------------------
+ * 10.2 点选打孔（v33.82 / v33.83 加面引用）
  *   点实体表面（平面或曲面）→ 取该点的表面法向当孔轴，弹卡片调参数（实时预览），
- *   确定后按「世界坐标快照基准面」存成一条 hole 特征 —— 与按坐标打孔走同一套重建。
+ *   确定后存成一条 hole 特征：世界坐标快照 + **面引用 att**（随草图联动）。
  * ------------------------------------------------------------------------ */
 function beginDrillAt(hit) {
   if (!S.solid) { toast("请先拉伸出一个实体"); return null; }
@@ -16390,10 +16627,26 @@ function beginDrillAt(hit) {
      比"猜三角绕序"稳：CSG 输出里同平面可能有重复面。 */
   var inward = csgContainsPoint(S.solid, p.clone().addScaledVector(nrm, 0.4));
   var dir = inward ? nrm.clone() : nrm.clone().negate();
-  var u = (Math.abs(dir.z) < 0.9 ? new CL_T.Vector3(0, 0, 1) : new CL_T.Vector3(1, 0, 0));
-  u.addScaledVector(dir, -u.dot(dir)); u.normalize();
-  var v = new CL_T.Vector3().crossVectors(dir, u).normalize();
-  S.drill = { p: p, n: dir, u: u, v: v, out: nrm };
+  /* v33.83：先把落点挂到"哪张面"上（端面 / 侧壁）。挂上了就用该面的平面基当卡片里
+     「偏移 U/V」的方向 —— 与重建时的解析口径一致，预览和结果不会对不上。
+     自检（解析点与落点差 >0.05mm）不过就当挂不上，退回 v33.82 的世界坐标快照。 */
+  var att = null, rp = null;
+  try {
+    var a1 = holeAttachFromHit(p, nrm, 0, 0);
+    if (a1 && holeAttCheck(a1, { x: 0, y: 0 }, p)) { att = a1; rp = holeAttPlane({ att: att, cfg: { x: 0, y: 0 } }); }
+  } catch (e1) { att = null; rp = null; }
+  var u, v;
+  if (rp) {
+    u = V3(rp.u).normalize(); u.addScaledVector(dir, -u.dot(dir));
+    if (u.lengthSq() < 1e-8) { u.set(1, 0, 0); u.addScaledVector(dir, -u.dot(dir)); }
+    u.normalize();
+    v = new CL_T.Vector3().crossVectors(dir, u).normalize();
+  } else {
+    u = (Math.abs(dir.z) < 0.9 ? new CL_T.Vector3(0, 0, 1) : new CL_T.Vector3(1, 0, 0));
+    u.addScaledVector(dir, -u.dot(dir)); u.normalize();
+    v = new CL_T.Vector3().crossVectors(dir, u).normalize();
+  }
+  S.drill = { p: p, n: dir, u: u, v: v, out: nrm, att: att };
   S.drillSpan = 0; S.drillSpanKey = "";
   S.drillCfg.x = 0; S.drillCfg.y = 0;
   openDrillDlg();
@@ -16480,7 +16733,7 @@ function drillCommit() {
     n: [+f.n.x.toFixed(5), +f.n.y.toFixed(5), +f.n.z.toFixed(5)],
     color: "#e39743"
   };
-  var ok = drillHole(copyObj(S.drillCfg), pl);
+  var ok = drillHole(copyObj(S.drillCfg), pl, f.att || null);
   if (ok) S.drill = null;
   else drillPrevRefresh();
   return ok;
@@ -16491,7 +16744,8 @@ function openDrillDlg() {
   S.dlg = { kind: "drill", keepTool: true, ok: drillCommit };
   var unit = ' style="font-style:normal;font-size:10px;color:#9aa9bb"';
   var body = '<h5>点选打孔<s id="dlgX">✕</s></h5>' +
-    '<div class="cl-dlg-sub">孔轴 = 拾取点处的表面法向，朝材料内部钻 · 改参数即时预览</div>' +
+    '<div class="cl-dlg-sub">孔轴 = 拾取点处的表面法向，朝材料内部钻 · 改参数即时预览' +
+      (f.att ? '<br>位置已挂到「' + holeAttLabel(f.att) + '」· 之后改草图/厚度，孔跟着面走' : "") + '</div>' +
     '<div class="cl-dlg-row"><span>直径</span><input id="hdD" type="number" step="0.5" min="0.2" value="' + c.d + '"><em' + unit + '>mm</em></div>' +
     '<div class="cl-dlg-row"><span>深度</span><input id="hdDep" type="number" step="0.5" min="0" value="' + c.depth + '"' + (c.through ? " disabled" : "") + '><em' + unit + '>mm</em></div>' +
     '<label class="cl-dlg-chk"><input type="checkbox" id="hdThru"' + (c.through ? " checked" : "") + '> 通孔（钻穿，忽略深度）</label>' +
