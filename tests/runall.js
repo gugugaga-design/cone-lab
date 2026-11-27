@@ -29,6 +29,7 @@ const SUITES = [
   ["tests/solidcap.js", "点选保留剩余块封盖（实体）"],
   ["tests/filletundo.js","圆角顶点/移动跟随/撤销"],
   ["tests/custommodel.js","自建模型：保存/放置/拖动"],
+  ["tests/cuthole.js",  "贯穿孔烘进自建模型"],
   ["tests/parametric81.js","持久约束/尺寸事务/恢复"],
   ["tests/transforms81.js","阵列镜像保形/槽孔吸附"],
   ["tests/fillet81.js","圆角失败回滚/有效多选"],

@@ -8793,23 +8793,265 @@ function cmPickBakeSolids(){
   return out;
 }
 function cmMixVert(a,b){ return {p:a.p.clone().add(b.p).multiplyScalar(0.5), n:null}; }
-function cmEmitTri(t, u, out, depth){
+/* v33.85：烘焙"形状丢弃"的**自适应细化**。
+   旧实现只细一层（`depth<1`，每个跨界三角形变成 4 个）——
+   32 段圆台的侧面一个三角形就有 4.3×34mm，一层细分后仍有 8.5mm 的碎片，
+   一块 Φ14 的贯穿孔口被整片盖住（实测孔内残留 211mm² ＞ 孔口 154mm²，
+   用户："存出来的模型上面没有孔"）。
+   现在两条细化规则：
+     ① 跨界片（四个探测点有的丢有的留）一直二分到**边长 ≤ CM_BAKE_TOL**；
+     ② 完全不跨界但**很大**、且包围盒还落在形状包围球附近 → 也细一层再判
+        （孔可能整个落在一个大三角形中间，三个顶点和形心都在形状外，
+         不细分就永远发现不了 —— 长方体的一个面上只有 2 个三角形，最常见）。
+   代价只落在形状边界那一圈（实测单孔 ~+300 面），不影响整体面数。 */
+var CM_BAKE_TOL = 0.9;      // 细化到 0.9mm：孔口多边形误差 < 0.45mm
+var CM_BAKE_DEPTH = 7;      // 二分层数上限（由"边长 ≤ TOL"决定实际层数，这里只兜底防跑飞）
+/* 面数随孔数增长很快（一个 Φ14 孔在圆台侧面就要 ~6000 面）。存盘上限 12000，
+   而被 cmGeomData 的**等间隔抽样**降面会把孔重新填上。所以这里按面数分档把容差放大：
+   孔永远保持"开着"，只是孔口多边形粗一点（≤2~3mm），绝不回到"没有孔"。 */
+var CM_BAKE_SOFT = [3600, 6200, 8200];
+function cmBakeTolNow(out){
+  var t = CM_BAKE_TOL, i;
+  for(i=0;i<CM_BAKE_SOFT.length;i++) if(out.length > CM_BAKE_SOFT[i]) t *= 1.7;
+  return t;
+}
+function cmTriMaxEdge(t){
+  var a=t[0].p,b=t[1].p,c=t[2].p;
+  return Math.sqrt(Math.max(a.distanceToSquared(b), b.distanceToSquared(c), c.distanceToSquared(a)));
+}
+/* 形状的"影响范围"：≤4 个贯穿体按**轴线**判（贯穿孔在轴向是无限长的，
+   用球会把离得远的大三角形漏掉 —— 长方体端面只有 2 个三角形，孔正好在它中间时
+   三个顶点和形心都在孔外，用球判就永远发现不了，孔被整片盖住）；
+   部件掩码按包围球判即可。 */
+function cmBakeNearList(u){
+  var out=[], i;
+  if(!u) return out;
+  for(i=0;i<4;i++){
+    var A=u.uCylA.value[i];
+    if(!A || Math.abs(A.w)<=0.5) continue;
+    var C=u.uCylC.value[i], U=u.uCylU.value[i], V=u.uCylV.value[i];
+    var l=Math.hypot(A.x,A.y,A.z)||1;
+    var r=Math.max(Math.abs(C.w)||0, Math.abs(U.w)||0, Math.abs(V.w)||0, 1e-3);
+    out.push({cyl:1, ax:{x:A.x/l, y:A.y/l, z:A.z/l}, c:{x:C.x, y:C.y, z:C.z}, r:r*1.1+0.2});
+  }
+  for(i=0;i<4;i++){
+    var K=u.uPartK.value[i];
+    if(!K || Math.abs(K.x)<=0.5) continue;
+    var PC=u.uPartC.value[i], PD=u.uPartD.value[i];
+    out.push({cyl:0, c:{x:PC.x, y:PC.y, z:PC.z},
+      r:Math.sqrt(PD.x*PD.x+PD.y*PD.y+PD.z*PD.z)+0.5});
+  }
+  return out;
+}
+/* 三角形是否挨着这根轴线（顶点距离 / 轴线穿面 / 边中点距离） */
+function cmTriNearAxis(t, ax, c, r, tol){
+  var i, mn=1e9;
+  for(i=0;i<3;i++){
+    var p=t[i].p, wx=p.x-c.x, wy=p.y-c.y, wz=p.z-c.z;
+    var s=wx*ax.x+wy*ax.y+wz*ax.z;
+    var dx=wx-ax.x*s, dy=wy-ax.y*s, dz=wz-ax.z*s;
+    var d=Math.sqrt(dx*dx+dy*dy+dz*dz);
+    if(d<mn) mn=d;
+  }
+  var lim=r+tol;
+  if(mn<=lim) return true;
+  /* 轴线穿过三角形：把轴与三角形所在平面的交点解出来，看在不在三角形内 */
+  var a=t[0].p, b=t[1].p, cc=t[2].p;
+  var ux=b.x-a.x, uy=b.y-a.y, uz=b.z-a.z, vx=cc.x-a.x, vy=cc.y-a.y, vz=cc.z-a.z;
+  var nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
+  var nl=Math.sqrt(nx*nx+ny*ny+nz*nz);
+  if(!(nl>1e-12)) return false;
+  nx/=nl; ny/=nl; nz/=nl;
+  var den=nx*ax.x+ny*ax.y+nz*ax.z;
+  if(Math.abs(den)<1e-9) return false;
+  var s2=-(nx*(a.x-c.x)+ny*(a.y-c.y)+nz*(a.z-c.z))/den;
+  var px=c.x+ax.x*s2, py=c.y+ax.y*s2, pz=c.z+ax.z*s2;
+  var wx2=px-a.x, wy2=py-a.y, wz2=pz-a.z;
+  var d00=ux*ux+uy*uy+uz*uz, d01=ux*vx+uy*vy+uz*vz, d11=vx*vx+vy*vy+vz*vz;
+  var d20=wx2*ux+wy2*uy+wz2*uz, d21=wx2*vx+wy2*vy+wz2*vz;
+  var den2=d00*d11-d01*d01;
+  if(Math.abs(den2)<1e-12) return false;
+  var vv=(d11*d20-d01*d21)/den2, ww=(d00*d21-d01*d20)/den2;
+  if(vv>=-0.02 && ww>=-0.02 && vv+ww<=1.02) return true;   // 轴从三角形中间穿过
+  /* 边中点也探一下（斜着贴近的大三角形） */
+  for(i=0;i<3;i++){
+    var q1=t[i].p, q2=t[(i+1)%3].p;
+    var mx=(q1.x+q2.x)/2-c.x, my=(q1.y+q2.y)/2-c.y, mz=(q1.z+q2.z)/2-c.z;
+    var ss=mx*ax.x+my*ax.y+mz*ax.z;
+    var ex=mx-ax.x*ss, ey=my-ax.y*ss, ez=mz-ax.z*ss;
+    if(Math.sqrt(ex*ex+ey*ey+ez*ez)<=lim) return true;
+  }
+  return false;
+}
+function cmTriNearSpheres(t, nearList, tol){
+  if(!nearList || !nearList.length) return false;
+  var a=t[0].p, b=t[1].p, c=t[2].p;
+  var x0=Math.min(a.x,b.x,c.x)-tol, x1=Math.max(a.x,b.x,c.x)+tol;
+  var y0=Math.min(a.y,b.y,c.y)-tol, y1=Math.max(a.y,b.y,c.y)+tol;
+  var z0=Math.min(a.z,b.z,c.z)-tol, z1=Math.max(a.z,b.z,c.z)+tol;
+  for(var i=0;i<nearList.length;i++){
+    var s=nearList[i];
+    if(s.cyl){
+      /* 先用包围盒粗筛，再精确判轴线 */
+      var dx=Math.max(x0-s.c.x, 0, s.c.x-x1);
+      var dy=Math.max(y0-s.c.y, 0, s.c.y-y1);
+      var dz=Math.max(z0-s.c.z, 0, s.c.z-z1);
+      var diag=Math.max(x1-x0, y1-y0, z1-z0);
+      if(dx*dx+dy*dy+dz*dz > (s.r+diag)*(s.r+diag)) continue;
+      if(cmTriNearAxis(t, s.ax, s.c, s.r, tol)) return true;
+    } else {
+      var ex2=Math.max(x0-s.c.x, 0, s.c.x-x1);
+      var ey2=Math.max(y0-s.c.y, 0, s.c.y-y1);
+      var ez2=Math.max(z0-s.c.z, 0, s.c.z-z1);
+      if(ex2*ex2+ey2*ey2+ez2*ez2 <= s.r*s.r) return true;
+    }
+  }
+  return false;
+}
+/* --------------------------------------------------------------------------
+ * v33.86：**圆柱孔用解析裁剪**（细分法的碎片问题）
+ * --------------------------------------------------------------------------
+ * 用户："这个孔上面完全就是糊的呀？全是噪点呀！"
+ * 细分法（cmEmitTri 二分）在圆台侧面这种 4mm×35mm 的细长三角形上，
+ * 沿孔口一带会切出几千个细长碎片（一个 Φ14 孔 ~4800 面），焊接 + 平面着色后
+ * 孔口就是一圈毛刺/噪点，孔里面反而被碎片的亮面糊住。
+ *
+ * 现在：把圆柱（挖孔，keep=+1，形状码 1，无方/矩形半宽）当成**凸多面体**，
+ * 用它的每个侧面（32 边形）与两个端盖平面依次切三角形：
+ * 每切一刀，"外侧"那块就是留下的材料（凸多边形，扇形三角化），"内侧"继续切，
+ * 最后内侧那块正好是孔里该丢的部分。一次切成型，孔口是干净的 32 边形，
+ * 没有碎片，面数从 ~4800 降到 ~几百。
+ * 其它形状（方孔/球/锥/槽孔...）继续走细分兜底。
+ * ------------------------------------------------------------------------ */
+var CM_CYL_SEG = 32;          // 孔壁近似 32 边形：r=7 时误差 0.034mm
+function cmCylAnalytic(u){
+  var i, out=[];
+  if(!u) return null;
+  for(i=0;i<4;i++){
+    var K0=u.uPartK.value[i];
+    if(K0 && Math.abs(K0.x)>0.5) return null;        // 有部件掩码时并集语义太复杂 → 走细分
+  }
+  for(i=0;i<4;i++){
+    var A=u.uCylA.value[i];
+    if(!A || Math.abs(A.w)<=0.5) continue;
+    var C=u.uCylC.value[i], U=u.uCylU.value[i], V=u.uCylV.value[i], L=u.uCylL.value[i];
+    if(Math.abs(A.w)>1.5) return null;               // 只做圆柱/方孔（形状码 1）
+    if(!(A.w>0)) return null;                        // 只做 keep=+1（挖掉孔内）
+    var ax=Math.hypot(A.x,A.y,A.z)||1;
+    var hw=Math.abs(U.w)||0, hh=Math.abs(V.w)||0;    // >0 = 方孔/矩形孔（半宽），否则是圆孔
+    /* ★ 方孔的 uCylC.w 是 null（半径只在圆孔里用），所以半径检查必须放在"判定是不是圆孔"之后 */
+    if(!(hw>1e-6) && !(hh>1e-6) && !((C.w||0)>0.01)) return null;
+    var planes=[], K=CM_CYL_SEG, ap=(C.w||0)*Math.cos(Math.PI/K);
+    if(hw>1e-6 || hh>1e-6){
+      /* 方孔/矩形孔：4 个侧面 */
+      if(hw>1e-6){
+        planes.push({nx:U.x/ax, ny:U.y/ax, nz:U.z/ax, d:(U.x*C.x+U.y*C.y+U.z*C.z)+hw});
+        planes.push({nx:-U.x/ax, ny:-U.y/ax, nz:-U.z/ax, d:-(U.x*C.x+U.y*C.y+U.z*C.z)+hw});
+      }
+      if(hh>1e-6){
+        planes.push({nx:V.x/ax, ny:V.y/ax, nz:V.z/ax, d:(V.x*C.x+V.y*C.y+V.z*C.z)+hh});
+        planes.push({nx:-V.x/ax, ny:-V.y/ax, nz:-V.z/ax, d:-(V.x*C.x+V.y*C.y+V.z*C.z)+hh});
+      }
+    } else {
+      for(var j=0;j<K;j++){
+        var th=(j+0.5)*2*Math.PI/K, cs=Math.cos(th), sn=Math.sin(th);
+        var nx=(U.x*cs+V.x*sn)/ax, ny=(U.y*cs+V.y*sn)/ax, nz=(U.z*cs+V.z*sn)/ax;
+        var nl=Math.hypot(nx,ny,nz)||1; nx/=nl; ny/=nl; nz/=nl;
+        planes.push({nx:nx, ny:ny, nz:nz, d:nx*C.x+ny*C.y+nz*C.z+ap});
+      }
+    }
+    /* 端盖/长度限制：L.x = 沿轴总长（0 = 无限贯穿），L.y..L.z = 轴向区间（>0.5 才生效） */
+    var ac = A.x*C.x+A.y*C.y+A.z*C.z;
+    function cap(nx,ny,nz,dd){ planes.push({nx:nx/ax, ny:ny/ax, nz:nz/ax, d:dd}); }
+    if(L.x>0){
+      cap(A.x,A.y,A.z, ac + L.x*0.5);
+      cap(-A.x,-A.y,-A.z, -ac + L.x*0.5);
+    }
+    if(L.w>0.5){
+      cap(A.x,A.y,A.z, ac + L.z);
+      cap(-A.x,-A.y,-A.z, -ac - L.y);
+    }
+    out.push(planes);
+  }
+  return out.length ? out : null;
+}
+/* 多边形按平面切一刀（inside = n·p <= d），返回 [内侧, 外侧]（元素是 [x,y,z] 数组） */
+function cmSlicePoly(poly, pl){
+  var ins=[], outs=[], n=poly.length, i;
+  for(i=0;i<n;i++){
+    var a=poly[i], b=poly[(i+1)%n];
+    var da=pl.nx*a[0]+pl.ny*a[1]+pl.nz*a[2]-pl.d;
+    var db=pl.nx*b[0]+pl.ny*b[1]+pl.nz*b[2]-pl.d;
+    if(da<=0) ins.push(a); else outs.push(a);
+    if((da<0 && db>0)||(da>0 && db<0)){
+      var t=da/(da-db);
+      var q=[a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t];
+      ins.push(q); outs.push(q);
+    }
+  }
+  return [ins.length>=3?ins:null, outs.length>=3?outs:null];
+}
+/* 用一组平面把一个凸多边形"挖掉一块凸多面体"：每切一刀收走外侧那块（凸、可直接三角化），
+   内侧继续挨下一刀；最后一刀之后还留在内侧的就是孔里该丢的料 —— **必须丢掉**。
+   ★ v33.86 的坑：多孔时如果把"内侧残块"接着喂给下一个孔，等于把已经挖掉的料又当材料算回来
+   （实测 2 个孔时面积从 23.5 涨回 100）—— 所以每个孔独立求"外侧块"。 */
+function cmCutByPlanes(polys, planes){
+  var remain=[], q, k, m;
+  for(q=0;q<polys.length;q++){
+    var cur=[polys[q]];
+    for(k=0;k<planes.length && cur.length;k++){
+      var nx=[];
+      for(m=0;m<cur.length;m++){
+        var s=cmSlicePoly(cur[m], planes[k]);
+        if(s[1]) remain.push(s[1]);
+        if(s[0]) nx.push(s[0]);
+      }
+      cur=nx;
+    }
+  }
+  return remain;
+}
+function cmSubtractConvex(t, planeSets, out){
+  var polys=[[[t[0].p.x,t[0].p.y,t[0].p.z],
+              [t[1].p.x,t[1].p.y,t[1].p.z],
+              [t[2].p.x,t[2].p.y,t[2].p.z]]], c;
+  for(c=0;c<planeSets.length;c++){
+    polys=cmCutByPlanes(polys, planeSets[c]);
+    if(!polys.length) return;
+  }
+  for(var q=0;q<polys.length;q++){
+    var poly=polys[q];
+    for(var k=1;k+1<poly.length;k++){
+      out.push([{p:new THREE.Vector3(poly[0][0],poly[0][1],poly[0][2]), n:null},
+                {p:new THREE.Vector3(poly[k][0],poly[k][1],poly[k][2]), n:null},
+                {p:new THREE.Vector3(poly[k+1][0],poly[k+1][1],poly[k+1][2]), n:null}]);
+    }
+  }
+}
+function cmEmitTri(t, u, out, depth, sph, cyl){
   if(!u){ out.push(t); return; }
+  if(cyl){ cmSubtractConvex(t, cyl, out); return; }   // v33.86：圆柱孔走解析裁剪
   var c=t[0].p.clone().add(t[1].p).add(t[2].p).multiplyScalar(1/3);
   var f=[cmShaderDiscard(u,t[0].p),cmShaderDiscard(u,t[1].p),cmShaderDiscard(u,t[2].p),cmShaderDiscard(u,c)];
   if(f[0]&&f[1]&&f[2]&&f[3]) return;      // 整片被着色器丢掉 → 不进模型
-  if(depth<1 && (f[0]||f[1]||f[2]||f[3])){
-    /* 跨界三角：细分一次再判，切口边缘更贴屏幕上的形状 */
-    var a=cmMixVert(t[0],t[1]), b=cmMixVert(t[1],t[2]), d=cmMixVert(t[2],t[0]);
-    cmEmitTri([t[0],a,d],u,out,depth+1);
-    cmEmitTri([a,t[1],b],u,out,depth+1);
-    cmEmitTri([d,b,t[2]],u,out,depth+1);
-    cmEmitTri([a,b,d],u,out,depth+1);
-    return;
+  if(depth<CM_BAKE_DEPTH){
+    var tol=cmBakeTolNow(out);
+    var size=cmTriMaxEdge(t), anyIn=f[0]||f[1]||f[2]||f[3], refine=false;
+    if(size>tol){
+      refine = anyIn || (size>tol*6 && cmTriNearSpheres(t, sph||u._sph, tol));
+    }
+    if(refine){
+      /* 跨界三角：细分一次再判，切口边缘更贴屏幕上的形状 */
+      var a=cmMixVert(t[0],t[1]), b=cmMixVert(t[1],t[2]), d=cmMixVert(t[2],t[0]);
+      cmEmitTri([t[0],a,d],u,out,depth+1,sph);
+      cmEmitTri([a,t[1],b],u,out,depth+1,sph);
+      cmEmitTri([d,b,t[2]],u,out,depth+1,sph);
+      cmEmitTri([a,b,d],u,out,depth+1,sph);
+      return;
+    }
   }
   out.push(t);
-}
-/* 主立体几何是否可用（实验室是 0 顶点的占位体：coneF 有网格但没三角形） */
+}/* 主立体几何是否可用（实验室是 0 顶点的占位体：coneF 有网格但没三角形） */
 function cmMainGeoUsable(){
   var g = geo;
   return !!(g && g.attributes && g.attributes.position && g.attributes.position.count > 0);
@@ -8942,8 +9184,10 @@ function cmBakeTriangles(outGroups){
     var planes=(mat && mat.clipIntersection!==true && mat.clippingPlanes && mat.clippingPlanes.length)?mat.clippingPlanes:null;
     tris=cmClipTriangles(tris, planes);
     var u=(mat && mat.userData) ? mat.userData.cylU : null;
+    var sph=u ? cmBakeNearList(u) : null;    // v33.85/86：细化判据用的"形状影响范围"，每块实体算一次
+    var cyl=u ? cmCylAnalytic(u) : null;     // v33.86：纯圆柱孔 → 解析裁剪（不再细分出碎片）
     var before=all.length;
-    tris.forEach(function(t){ cmEmitTri(t,u,all,0); });
+    tris.forEach(function(t){ cmEmitTri(t,u,all,0,sph,cyl); });
     if(outGroups) for(var q=before;q<all.length;q++) outGroups[q]=src.g;
   });
   return all;
