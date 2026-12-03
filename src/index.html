@@ -1048,11 +1048,11 @@ function makeSolidGeo(){
     return new THREE.CylinderGeometry(S.Rtop, S.R, S.H, S.sides, 1, false);
   }
   if(shape === "cyl"){
-    return new THREE.CylinderGeometry(S.R, S.R, S.H, 64, 1, false);
+    return new THREE.CylinderGeometry(S.R, S.R, S.H, cmCurveSegments(S.R), 1, false);
   }
   if(shape === "cylz"){
     // 平放圆柱：先建竖圆柱，再绕 X 转 90° → 轴沿 Z
-    var gc = new THREE.CylinderGeometry(S.R, S.R, S.H, 64, 1, false);
+    var gc = new THREE.CylinderGeometry(S.R, S.R, S.H, cmCurveSegments(S.R), 1, false);
     gc.rotateX(Math.PI/2);
     return gc;
   }
@@ -1064,7 +1064,7 @@ function makeSolidGeo(){
        染上顶面亮度 —— 用户看到的就是"好多毛边"。改成四片硬法线几何拼接：
        外壁（Cylinder 开口）+ 内壁（法线翻向内腔）+ 上/下 Ring 封环，
        每片法线严格轴向，拐角处顶点不共享 —— 与 CylinderGeometry 同级的硬边。 */
-    var RiG = S.Ri, SEG = 64, parts9 = [];
+    var RiG = S.Ri, SEG = cmCurveSegments(R), parts9 = [];
     /* 外壁：开口圆柱，法线径向朝外（原生正确） */
     parts9.push(new THREE.CylinderGeometry(R, R, H, SEG, 1, true));
     /* 内壁：开口圆柱 + 索引反序 + 法线取反 → 正面朝内腔、法线径向朝轴 */
@@ -1165,8 +1165,6 @@ function applyQuadVisibility(){
 }
 
 /* ============ 裁剪逻辑（显示全部 / 只显示交集） ============ */
-// n·p - d >= 0 一侧保留。用"反向平面"(n'=-n, d'=+d) 表示保留另一侧。
-function negPlane(p){ return new THREE.Plane().copy(p).negate(); }
 /* 交集是否为空：在锥体内采样，看是否存在同时满足所有平面 (n·p-d>=0) 的点。
    注意：真正的“共同块”对每个面都应取法向侧；若用户把面拖到法向都背离锥体，
    交集就是空的——此时必须明确提示，而不是让锥体整体消失。 */
@@ -1692,6 +1690,240 @@ function conicPoints(f, N){
   var d = faceConst(f, nv);
   return sectionPointsND(nv, d, N);
 }
+function conicLoops(f, N){
+  var nv = faceNormalV(f);
+  var d = faceConst(f, nv);
+  return sectionLoopsND(nv, d, N);
+}
+/* 平面 n·p = d 与主立体的截交线环（用于绘制闭合交线）：
+   返回 [{pts: Vector3[], closed: bool, classifyPts?: Vector3[]}, ...] */
+function sectionLoopsND(nv, d, N){
+  N = N || 180;
+  if(SHAPES[shape].lab) return [];
+  if(SHAPES[shape].lying){
+    var loop0 = polySection(nv, d);
+    if(loop0.length < 3) return [];
+    return [{pts: densifyLoop(loop0, 4), closed: true}];
+  }
+  if(isPoly()){
+    var nl = flipped ? new THREE.Vector3(-nv.x, -nv.y, nv.z) : nv.clone();
+    var loop = polySection(nl, d);
+    if(loop.length < 3) return [];
+    var outP = densifyLoop(loop, 4);
+    if(flipped) outP.forEach(function(P){ P.set(-P.x, -P.y, P.z); });
+    return [{pts: outP, closed: true}];
+  }
+  function cylSectionArcs(rad){
+    var c0 = d / nv.y;
+    var a1 = rad * nv.x / nv.y, b1 = rad * nv.z / nv.y;
+    var amp = Math.hypot(a1, b1), phi = Math.atan2(b1, a1);
+    if(amp < 1e-9){
+      if(Math.abs(c0) > H/2 + 1e-6) return {full:false, arcs:[], caps:{}};
+      var yy = Math.max(-H/2, Math.min(H/2, c0)), ptsH = [];
+      for(var k0=0; k0<N; k0++){
+        var th0 = k0/N*Math.PI*2;
+        ptsH.push(new THREE.Vector3(rad*Math.cos(th0), yy, rad*Math.sin(th0)));
+      }
+      return {full:true, arcs:[ptsH], caps:{}};
+    }
+    var uMin = (c0 - H/2) / amp, uMax = (c0 + H/2) / amp;
+    if(uMax < -1 + 1e-7 || uMin > 1 - 1e-7) return {full:false, arcs:[], caps:{}};
+    if(uMin <= -1 + 1e-7 && uMax >= 1 - 1e-7){
+      var ptsF = [];
+      for(var kf=0; kf<N; kf++){
+        var thf = kf/N*Math.PI*2, cf = Math.cos(thf), sf = Math.sin(thf);
+        var yf = (d - rad*(nv.x*cf + nv.z*sf))/nv.y;
+        ptsF.push(new THREE.Vector3(rad*cf, yf, rad*sf));
+      }
+      return {full:true, arcs:[ptsF], caps:{}};
+    }
+    var hitTop = (uMax < 1 - 1e-7), hitBot = (uMin > -1 + 1e-7);
+    var aLo = hitTop ? Math.acos(Math.max(-1, Math.min(1, uMax))) : 0;
+    var aHi = hitBot ? Math.acos(Math.max(-1, Math.min(1, uMin))) : Math.PI;
+    function sampleArc(thA, thB, yStart, yEnd){
+      var span = Math.abs(thB - thA);
+      var M = Math.max(24, Math.round(N * span / (Math.PI*2)));
+      var arr = [];
+      for(var i=0; i<=M; i++){
+        var th = thA + (thB - thA)*(i/M);
+        var cc = Math.cos(th), ss = Math.sin(th);
+        var yy = (i===0 && yStart!=null) ? yStart
+               : (i===M && yEnd!=null)   ? yEnd
+               : Math.max(-H/2, Math.min(H/2, (d - rad*(nv.x*cc + nv.z*ss))/nv.y));
+        arr.push(new THREE.Vector3(rad*cc, yy, rad*ss));
+      }
+      return arr;
+    }
+    var arcs = [], caps = {top:[], bot:[]};
+    if(!hitTop && hitBot){
+      var a1b = sampleArc(phi - aHi, phi + aHi, -H/2, -H/2);
+      arcs.push(a1b);
+      caps.bot.push(a1b[0], a1b[a1b.length-1]);
+    } else if(hitTop && !hitBot){
+      var a1t = sampleArc(phi + aLo, phi + Math.PI*2 - aLo, H/2, H/2);
+      arcs.push(a1t);
+      caps.top.push(a1t[0], a1t[a1t.length-1]);
+    } else if(hitTop && hitBot){
+      var arcP = sampleArc(phi + aLo, phi + aHi, H/2, -H/2);
+      var arcM = sampleArc(phi - aHi, phi - aLo, -H/2, H/2);
+      arcs.push(arcP, arcM);
+      caps.top.push(arcM[arcM.length-1], arcP[0]);
+      caps.bot.push(arcP[arcP.length-1], arcM[0]);
+    }
+    return {full:false, arcs:arcs, caps:caps};
+  }
+  if(SHAPES[shape].hollow){
+    var Ri2 = SHAPES[shape].Ri;
+    if(Math.abs(nv.y) < 1e-4){
+      var distH = Math.abs(d);
+      var baseH = nv.clone().multiplyScalar(d);
+      var hdH = new THREE.Vector3(-nv.z, 0, nv.x).normalize();
+      var upH = new THREE.Vector3(0,1,0), outH = [];
+      [R, Ri2].forEach(function(rr, li){
+        if(li === 1 && distH >= Ri2 - 1e-6) return;
+        var halfT = Math.sqrt(Math.max(0, rr*rr - distH*distH));
+        var corners = [
+          baseH.clone().addScaledVector(hdH, -halfT).addScaledVector(upH, -H/2),
+          baseH.clone().addScaledVector(hdH,  halfT).addScaledVector(upH, -H/2),
+          baseH.clone().addScaledVector(hdH,  halfT).addScaledVector(upH,  H/2),
+          baseH.clone().addScaledVector(hdH, -halfT).addScaledVector(upH,  H/2)
+        ];
+        outH.push({pts: densifyLoop(corners, 4), closed: true});
+      });
+      return outH;
+    }
+    var outer = cylSectionArcs(R), inner = cylSectionArcs(Ri2), resH = [];
+    var allOutPts = [];
+    outer.arcs.forEach(function(a){ allOutPts = allOutPts.concat(a); resH.push({pts:a, closed:outer.full}); });
+    inner.arcs.forEach(function(a){ resH.push({pts:a, closed:inner.full}); });
+    var hdCap = new THREE.Vector3(-nv.z, 0, nv.x);
+    if(hdCap.lengthSq() > 1e-12){
+      hdCap.normalize();
+      ["top","bot"].forEach(function(ck){
+        var op = (outer.caps[ck]||[]), ip = (inner.caps[ck]||[]);
+        if(op.length === 2 && ip.length === 2){
+          var sorted = op.concat(ip).sort(function(p,q){ return p.dot(hdCap) - q.dot(hdCap); });
+          resH.push({pts:[sorted[0].clone(), sorted[1].clone()], closed:false, classifyPts:allOutPts});
+          resH.push({pts:[sorted[2].clone(), sorted[3].clone()], closed:false, classifyPts:allOutPts});
+        } else if(op.length === 2){
+          resH.push({pts:[op[0].clone(), op[1].clone()], closed:false, classifyPts:allOutPts});
+        }
+      });
+    }
+    return resH;
+  }
+  if(shape === "cyl"){
+    if(Math.abs(nv.y) < 1e-4){
+      var dist = Math.abs(d);
+      if(dist >= R - 1e-6) return [];
+      var hd = new THREE.Vector3(-nv.z, 0, nv.x).normalize();
+      var halfT = Math.sqrt(Math.max(0, R*R - dist*dist));
+      var base = nv.clone().multiplyScalar(d), up = new THREE.Vector3(0,1,0);
+      var cornersC = [
+        base.clone().addScaledVector(hd, -halfT).addScaledVector(up, -H/2),
+        base.clone().addScaledVector(hd,  halfT).addScaledVector(up, -H/2),
+        base.clone().addScaledVector(hd,  halfT).addScaledVector(up,  H/2),
+        base.clone().addScaledVector(hd, -halfT).addScaledVector(up,  H/2)
+      ];
+      return [{pts: densifyLoop(cornersC, 4), closed: true}];
+    }
+    var cy = cylSectionArcs(R), resC = [], allCy = [];
+    cy.arcs.forEach(function(a){ allCy = allCy.concat(a); resC.push({pts:a, closed:cy.full}); });
+    ["top","bot"].forEach(function(ck){
+      var cp = cy.caps[ck] || [];
+      if(cp.length === 2){
+        resC.push({pts:[cp[0].clone(), cp[1].clone()], closed:false, classifyPts:allCy});
+      }
+    });
+    return resC;
+  }
+  if(shape === "hemi"){
+    var yc = flipped ? H/2 : -H/2, dir = flipped ? -1 : 1;
+    var s0 = nv.y*yc - d;
+    if(Math.abs(s0) >= R - 1e-6) return [];
+    var rho = Math.sqrt(Math.max(0, R*R - s0*s0));
+    var ctr = new THREE.Vector3(0, yc, 0).addScaledVector(nv, -s0);
+    var ref = Math.abs(nv.y) < 0.9 ? new THREE.Vector3(0,1,0) : new THREE.Vector3(1,0,0);
+    var U = new THREE.Vector3().crossVectors(ref, nv).normalize();
+    var V = new THREE.Vector3().crossVectors(nv, U).normalize();
+    var c0h = dir*(ctr.y - yc), a1h = dir*rho*U.y, b1h = dir*rho*V.y;
+    var amph = Math.hypot(a1h, b1h);
+    if(c0h - amph >= -1e-6){
+      var ptsHC = [];
+      for(var kh=0; kh<N; kh++){
+        var th2 = kh/N*Math.PI*2;
+        ptsHC.push(ctr.clone().addScaledVector(U, rho*Math.cos(th2)).addScaledVector(V, rho*Math.sin(th2)));
+      }
+      return [{pts: ptsHC, closed: true}];
+    }
+    if(c0h + amph <= 1e-6) return [];
+    var phih = Math.atan2(b1h, a1h);
+    var deltah = Math.acos(Math.max(-1, Math.min(1, -c0h / amph)));
+    var thA = phih - deltah, thB = phih + deltah;
+    var Mh = Math.max(24, Math.round(N * (2*deltah) / (Math.PI*2)));
+    var arcH = [];
+    for(var ih=0; ih<=Mh; ih++){
+      var thh = thA + (thB - thA)*(ih/Mh);
+      var Ph = ctr.clone().addScaledVector(U, rho*Math.cos(thh)).addScaledVector(V, rho*Math.sin(thh));
+      if(ih===0 || ih===Mh) Ph.y = yc;
+      arcH.push(Ph);
+    }
+    return [
+      {pts: arcH, closed: false},
+      {pts: [arcH[arcH.length-1].clone(), arcH[0].clone()], closed: false, classifyPts: arcH}
+    ];
+  }
+  // 圆锥：y = apexY + t*(baseY - apexY), r = t*R, t ∈ [0,1]
+  var apexY = flipped ? -H/2 : H/2, baseY = flipped ? H/2 : -H/2;
+  var num = d - nv.y*apexY;
+  var bAmp = Math.hypot(nv.x, nv.z), phiC = Math.atan2(nv.z, nv.x);
+  if(Math.abs(num) < 1e-5){
+    var cBase = nv.y*(baseY - apexY), aBase = R*bAmp;
+    if(aBase <= Math.abs(cBase) + 1e-6) return [];
+    var dlt = Math.acos(Math.max(-1, Math.min(1, -cBase/aBase)));
+    var Apx = new THREE.Vector3(0, apexY, 0);
+    var B1 = new THREE.Vector3(R*Math.cos(phiC-dlt), baseY, R*Math.sin(phiC-dlt));
+    var B2 = new THREE.Vector3(R*Math.cos(phiC+dlt), baseY, R*Math.sin(phiC+dlt));
+    return [{pts: densifyLoop([Apx, B1, B2], 4), closed: true}];
+  }
+  var k0 = nv.y*(baseY - apexY)/num, k1 = R*bAmp/num;
+  if(Math.abs(k1) < 1e-9){
+    if(k0 < 1 - 1e-6) return [];
+    var t0 = 1/k0, y0 = apexY + t0*(baseY - apexY), r0 = t0*R, pts0 = [];
+    for(var s0c=0; s0c<N; s0c++){
+      var th0c = s0c/N*Math.PI*2;
+      pts0.push(new THREE.Vector3(r0*Math.cos(th0c), y0, r0*Math.sin(th0c)));
+    }
+    return [{pts: pts0, closed: true}];
+  }
+  var cAng = (k1 > 0) ? phiC : (phiC + Math.PI), absK1 = Math.abs(k1);
+  var rhs = (1 - k0)/absK1;
+  if(rhs > 1 - 1e-7) return [];
+  if(rhs <= -1 + 1e-7){
+    var ptsCE = [];
+    for(var sc=0; sc<N; sc++){
+      var thc = sc/N*Math.PI*2;
+      var tc = 1 / (k0 + k1*Math.cos(thc - phiC));
+      var yc2 = apexY + tc*(baseY - apexY), rc2 = tc*R;
+      ptsCE.push(new THREE.Vector3(rc2*Math.cos(thc), yc2, rc2*Math.sin(thc)));
+    }
+    return [{pts: ptsCE, closed: true}];
+  }
+  var deltaC = Math.acos(Math.max(-1, Math.min(1, rhs)));
+  var thStart = cAng - deltaC, thEnd = cAng + deltaC;
+  var Mc = Math.max(48, Math.round(N * (2*deltaC) / (Math.PI*2)));
+  var arcC = [];
+  for(var ic=0; ic<=Mc; ic++){
+    var thcc = thStart + (thEnd - thStart)*(ic/Mc);
+    var tcc = (ic===0 || ic===Mc) ? 1 : Math.min(1, Math.max(0, 1 / (k0 + k1*Math.cos(thcc - phiC))));
+    var ycc = apexY + tcc*(baseY - apexY), rcc = tcc*R;
+    arcC.push(new THREE.Vector3(rcc*Math.cos(thcc), ycc, rcc*Math.sin(thcc)));
+  }
+  return [
+    {pts: arcC, closed: false},
+    {pts: [arcC[arcC.length-1].clone(), arcC[0].clone()], closed: false, classifyPts: arcC}
+  ];
+}
 /* 平面 n·p = d 与立体的截线采样（世界坐标，按顺序） */
 function sectionPointsND(nv, d, N){
   N = N || 120;
@@ -2081,15 +2313,20 @@ function cylMouthT(c, sgn){
        · 空心圆柱的轴孔：从内腔出发先进入材料再穿出外壁，孔口=外壁 ✓。 */
   var ax = cylAxis(c).clone().normalize(), P = cylPoint(c);
   var dir = ax.clone().multiplyScalar(sgn);
-  var prevIn = insideCone(P), prevS = 0, mouthT = null;
+  var ps=SHAPES[shape].lab?activeParts():[],ms=SHAPES[shape].lab?activeCustomBodies():[];
+  function material(p){if(!SHAPES[shape].lab)return insideCone(p);
+    for(var i=0;i<ps.length;i++)if(insidePartWorld(ps[i],p))return true;
+    for(var j=0;j<ms.length;j++)if(cmInsideBody(ms[j],p))return true;
+    return false;}
+  var prevIn = material(P), prevS = 0, mouthT = null;
   for(var t = 0.5; t <= 400; t += 0.5){
     var q = P.clone().addScaledVector(dir, t);
-    var ins = insideCone(q);
+    var ins = material(q);
     if(ins !== prevIn){
       var l = prevS, h = t;
       for(var it=0; it<26; it++){
         var mid = (l+h)*0.5;
-        if(insideCone(P.clone().addScaledVector(dir, mid)) === prevIn) l = mid; else h = mid;
+        if(material(P.clone().addScaledVector(dir, mid)) === prevIn) l = mid; else h = mid;
       }
       if(prevIn && !ins) mouthT = (l+h)*0.5 * sgn;   // 材料内 → 体外：孔口（返回"相对 P 的轴坐标"，与旧实现同号）
       prevIn = ins;
@@ -3313,17 +3550,6 @@ function fitCircleBest(pts2){
   return {cx:cx, cy:cy, R:Math.sqrt(R2c)};
 }
 
-/* 三点定圆 */
-function circleFrom3(a, b, c){
-  var ax=a[0], ay=a[1], bx=b[0], by=b[1], cx=c[0], cy=c[1];
-  var d = 2*(ax*(by-cy) + bx*(cy-ay) + cx*(ay-by));
-  if(Math.abs(d) < 1e-9) return null;
-  var ux = ((ax*ax+ay*ay)*(by-cy) + (bx*bx+by*by)*(cy-ay) + (cx*cx+cy*cy)*(ay-by))/d;
-  var uy = ((ax*ax+ay*ay)*(cx-bx) + (bx*bx+by*by)*(ax-cx) + (cx*cx+cy*cy)*(bx-ax))/d;
-  var R = Math.hypot(ax-ux, ay-uy);
-  if(!isFinite(R) || R < 1e-9) return null;
-  return {cx:ux, cy:uy, R:R};
-}
 /* ---- 圆锥曲线识别（齐次广义特征值法，标准做法） ----
    二次曲线方程：a x² + b xy + c y² + d x + e y + f = 0
    把点代入得到齐次线性方程 M·q = 0（M 为 6×N 矩阵，q=[a,b,c,d,e,f]）。
@@ -3416,23 +3642,6 @@ function solve3x(M, r){
     }
   }
   var o2=[]; for(var i3=0;i3<nn;i3++) o2.push(A3[i3][nn]/A3[i3][i3]); return o2;
-}
-function solve5x(M, r){
-  var A2 = M.map(function(row,i){ return row.concat([r[i]]); }), nn = 5;
-  for(var c2=0;c2<nn;c2++){
-    var piv = c2;
-    for(var rr=c2+1; rr<nn; rr++) if(Math.abs(A2[rr][c2]) > Math.abs(A2[piv][c2])) piv = rr;
-    if(Math.abs(A2[piv][c2]) < 1e-12) return null;
-    var tmp = A2[c2]; A2[c2] = A2[piv]; A2[piv] = tmp;
-    for(var rr2=0; rr2<nn; rr2++){
-      if(rr2===c2) continue;
-      var f = A2[rr2][c2]/A2[c2][c2];
-      for(var cc=c2; cc<=nn; cc++) A2[rr2][cc] -= f*A2[c2][cc];
-    }
-  }
-  var sol = [];
-  for(var ii=0; ii<nn; ii++) sol.push(A2[ii][nn]/A2[ii][ii]);
-  return sol;
 }
 function makeCurveLabel(text, cid){
   var pad = 8, fs = 30;
@@ -4749,35 +4958,48 @@ function bodySurfPatches(c){
 /* 两条链按"哪两个端点相接"合并（mode 见调用处） */
 function mergeChainsAt(mode, A, B){
   var a = A.slice(), b = B.slice();
-  if(mode === 0) return a.concat(b);                       // A尾 ~ B头
-  if(mode === 1) return a.concat(b.reverse());             // A尾 ~ B尾
-  if(mode === 2) return a.reverse().concat(b);             // A头 ~ B头
+  if(mode === 0){ if(a[a.length-1].distanceToSquared(b[0]) < 1e-10) b = b.slice(1); return a.concat(b); }
+  if(mode === 1){ b.reverse(); if(a[a.length-1].distanceToSquared(b[0]) < 1e-10) b = b.slice(1); return a.concat(b); }
+  if(mode === 2){ a.reverse(); if(a[a.length-1].distanceToSquared(b[0]) < 1e-10) b = b.slice(1); return a.concat(b); }
+  if(b[b.length-1].distanceToSquared(a[0]) < 1e-10) a = a.slice(1);
   return b.concat(a);                                     // A头 ~ B尾
 }
-/* 把首尾相接的链拼成更长的链（跨面接点；相邻面边界采样重合，所以 tol 很小就够） */
+/* 把首尾相接的链拼成更长的链（优先按最小端点间距拼接；已自闭的环不与他链错粘；拼接后首尾在 tol 内则闭环） */
 function stitchChains(chains, tol){
   var list = (chains || []).map(function(p){ return p.slice(); });
-  if(list.length < 2) return list;
   var tol2 = tol*tol, changed = true, guard = 0;
-  function near(p, q){ return p.distanceToSquared(q) <= tol2; }
-  while(changed && guard++ < 400){
+  function isClosed(c){ return c.length >= 3 && c[0].distanceToSquared(c[c.length-1]) <= 1e-8; }
+  while(list.length >= 2 && changed && guard++ < 400){
     changed = false;
-    for(var i=0; i<list.length && !changed; i++){
-      for(var j=i+1; j<list.length && !changed; j++){
-        var A = list[i], B = list[j];
-        if(A.length < 2 || B.length < 2) continue;
-        var mode = -1;
-        if(near(A[A.length-1], B[0])) mode = 0;
-        else if(near(A[A.length-1], B[B.length-1])) mode = 1;
-        else if(near(A[0], B[0])) mode = 2;
-        else if(near(A[0], B[B.length-1])) mode = 3;
-        if(mode < 0) continue;
-        var merged = mergeChainsAt(mode, A, B);
-        list.splice(j, 1); list[i] = merged;
-        changed = true;
+    var bestD2 = tol2, bestI = -1, bestJ = -1, bestMode = -1;
+    for(var i=0; i<list.length; i++){
+      var A = list[i];
+      if(A.length < 2 || isClosed(A)) continue;
+      for(var j=i+1; j<list.length; j++){
+        var B = list[j];
+        if(B.length < 2 || isClosed(B)) continue;
+        var ds = [
+          A[A.length-1].distanceToSquared(B[0]),
+          A[A.length-1].distanceToSquared(B[B.length-1]),
+          A[0].distanceToSquared(B[0]),
+          A[0].distanceToSquared(B[B.length-1])
+        ];
+        for(var m=0; m<4; m++){
+          if(ds[m] <= bestD2){ bestD2 = ds[m]; bestI = i; bestJ = j; bestMode = m; }
+        }
       }
     }
+    if(bestI >= 0){
+      var merged = mergeChainsAt(bestMode, list[bestI], list[bestJ]);
+      list.splice(bestJ, 1); list[bestI] = merged;
+      changed = true;
+    }
   }
+  list.forEach(function(c){
+    if(c.length >= 3 && !isClosed(c) && c[0].distanceToSquared(c[c.length-1]) <= tol2){
+      c.push(c[0].clone());
+    }
+  });
   return list;
 }
 function penetrationCurves(c){
@@ -4970,9 +5192,14 @@ function buildCylVis(skipCurves){
            先沿折线等距加密到至少 40 点再建 tube。 */
         /* v26：折线加密到 ≥64 点，CatmullRom 张力 0.15→0.08（少过冲、更贴折线），
            管半径 0.9→0.62、管段数 ×3→×4、径向 6→8（更圆更细，看着更"准"）。 */
+        var isClosed = (pts.length >= 4 && pts[0].distanceTo(pts[pts.length-1]) <= 0.15);
         pts = densifyPolyline(pts, 64);
-        var path = new THREE.CatmullRomCurve3(pts, false, "catmullrom", 0.08);
-        var tube = new THREE.Mesh(new THREE.TubeGeometry(path, Math.min(320, pts.length*4), 0.62, 8, false),
+        var curvePts = pts.slice();
+        if(isClosed && curvePts.length >= 4 && curvePts[0].distanceTo(curvePts[curvePts.length-1]) < 1e-4){
+          curvePts.pop();
+        }
+        var path = new THREE.CatmullRomCurve3(curvePts, isClosed, "catmullrom", 0.08);
+        var tube = new THREE.Mesh(new THREE.TubeGeometry(path, Math.min(320, curvePts.length*4), 0.62, 8, isClosed),
           new THREE.MeshBasicMaterial({color:0x6bffa0, transparent:true, opacity:0.98,
             depthTest:false, depthWrite:false}));
         tube.renderOrder = 1002; tube.userData.hlDecor = true; tube.userData.hlCurve = true;
@@ -5037,7 +5264,7 @@ function partDefaults(k){
 }
 function partGeo(k, pr){
   var g;
-  if(k === "cone") g = new THREE.ConeGeometry(pr.r, pr.h, 48, 1, false);
+  if(k === "cone") g = new THREE.ConeGeometry(pr.r, pr.h, cmCurveSegments(pr.r), 1, false);
   else if(k === "sphere") g = new THREE.SphereGeometry(pr.r, 40, 28);
   else if(k === "hemi"){
     var pts = [new THREE.Vector2(0, 0)], NS = 30;
@@ -5049,13 +5276,13 @@ function partGeo(k, pr){
   }
   else if(k === "box") g = new THREE.BoxGeometry(pr.w, pr.h, pr.d);
   else if(k === "cube") g = new THREE.BoxGeometry(pr.a, pr.a, pr.a);
-  else if(k === "cyl") g = new THREE.CylinderGeometry(pr.r, pr.r, pr.h, 48, 1, false);
+  else if(k === "cyl") g = new THREE.CylinderGeometry(pr.r, pr.r, pr.h, cmCurveSegments(pr.r), 1, false);
   else if(k === "slot"){
     // 槽：开口朝上的 U 形（用 Lathe 做外圆 + 内腔的简化形：这里用圆柱挖去上半的块）
     g = new THREE.CylinderGeometry(pr.r != null ? pr.r : pr.w/2, pr.w/2, pr.h, 40, 1, false);
   }
   else if(k === "pyr3") g = new THREE.CylinderGeometry(0, pr.r, pr.h, 3, 1, false);
-  else if(k === "frustum") g = new THREE.CylinderGeometry(pr.rt, pr.r, pr.h, 48, 1, false);
+  else if(k === "frustum") g = new THREE.CylinderGeometry(pr.rt, pr.r, pr.h, cmCurveSegments(Math.max(pr.r,pr.rt)), 1, false);
   return g;
 }
 /* "槽"：上面是开口的 U 形槽 —— 用两个长方体拼（左壁/右壁/底板）不方便做单几何，
@@ -5185,14 +5412,14 @@ function partSurfPatches(pr){
   }
   var k = pr.k;
   if(k === "cyl"){
-    grid(36, 8, function(u,v){ return cen.clone()
+    var nvc = Math.max(12, Math.min(32, Math.round((pr.h||20)/3)));
+    grid(36, nvc, function(u,v){ return cen.clone()
       .addScaledVector(ux, Math.cos(u*Math.PI*2)*pr.r)
       .addScaledVector(uz, Math.sin(u*Math.PI*2)*pr.r)
       .addScaledVector(ax, (v-0.5)*pr.h); });
-    /* v33：补上两个端面圆盘。圆柱和别的体相贯时，交线常常落在端面上
-       （例如小圆柱插进大圆柱的顶面），只采侧面就会整段丢失。 */
+    /* 端面圆盘与侧面共用 36 段圆周，保证跨边点重合 */
     [1,-1].forEach(function(sg){
-      grid(28, 6, function(u,v){
+      grid(36, 6, function(u,v){
         var th=u*Math.PI*2, rr=pr.r*v;
         return cen.clone()
           .addScaledVector(ux, Math.cos(th)*rr)
@@ -5201,27 +5428,20 @@ function partSurfPatches(pr){
       });
     });
   } else if(k === "cone"){
-    grid(36, 10, function(u,v){
+    var nvk = Math.max(12, Math.min(28, Math.round((pr.h||20)/3)));
+    grid(36, nvk, function(u,v){
       var th = u*Math.PI*2, rad = pr.r*(1-v);
       return cen.clone()
         .addScaledVector(ux, Math.cos(th)*rad)
         .addScaledVector(uz, Math.sin(th)*rad)
         .addScaledVector(ax, (v-0.5)*pr.h); });
-    grid(28, 5, function(u,v){                      // 底面圆盘
+    grid(36, 6, function(u,v){                      // 底面圆盘（与侧面共用 36 段圆周）
       var th=u*Math.PI*2, rr=pr.r*v;
       return cen.clone()
         .addScaledVector(ux, Math.cos(th)*rr)
         .addScaledVector(uz, Math.sin(th)*rr)
         .addScaledVector(ax, -pr.h/2); });
   } else if(k === "pyr3"){
-    /* v33 修正（关键）：正三棱锥原来只在**3 条棱的中点方向**各撒一列，
-       一个面只有 1 列点 —— 相贯线必然断成几截、位置也不对。
-       现在按"每个侧面单独铺网格"来采样：3 个侧面各一张 u×v 网格，
-       再加底面三角形。这样相贯线在每个面上都连续。
-
-       注意相位：three.js 的 CylinderGeometry(0,R,h,3) 顶点在
-       x = R·sin(k), z = R·cos(k)（k=0,120°,240°），
-       而 insidePartLocal 也用 atan2(q.x,q.z) —— 必须一致，否则整块转 90°。 */
     var S3 = 3;
     function pyrBase(th){
       return cen.clone()
@@ -5230,29 +5450,29 @@ function partSurfPatches(pr){
         .addScaledVector(ax, -pr.h/2);
     }
     var apexP = cen.clone().addScaledVector(ax, pr.h/2);
+    var baseC = cen.clone().addScaledVector(ax, -pr.h/2);
     for(var f3=0; f3<S3; f3++){
       var th0 = f3/S3*Math.PI*2, th1 = (f3+1)/S3*Math.PI*2;
-      grid(14, 12, function(u,v){
-        /* u 沿底边方向，v 从底边(0)收到顶点(1) —— 严格落在侧面三角形平面上 */
-        var P0 = pyrBase(th0).lerp(pyrBase(th1), u);
+      var B0 = pyrBase(th0), B1 = pyrBase(th1);
+      grid(16, 12, function(u,v){
+        var P0 = B0.clone().lerp(B1, u);
         return P0.lerp(apexP, v);
       });
+      grid(16, 6, function(u,v){                       // 底面子三角：v=1 与侧面底边逐点重合
+        var P0 = B0.clone().lerp(B1, u);
+        return baseC.clone().lerp(P0, v);
+      });
     }
-    grid(16, 6, function(u,v){                         // 底面三角形（重心坐标扫掠）
-      var A = pyrBase(0), B = pyrBase(2*Math.PI/3), C = pyrBase(4*Math.PI/3);
-      var P0 = A.clone().lerp(B, u), P1 = A.clone().lerp(C, u);
-      return P0.lerp(P1, v);
-    });
   } else if(k === "frustum"){
-    grid(36, 8, function(u,v){
+    var nvf = Math.max(10, Math.min(28, Math.round((pr.h||20)/3)));
+    grid(36, nvf, function(u,v){
       var rad = pr.r + (pr.rt-pr.r)*v;
       return cen.clone()
         .addScaledVector(ux, Math.cos(u*Math.PI*2)*rad)
         .addScaledVector(uz, Math.sin(u*Math.PI*2)*rad)
         .addScaledVector(ax, (v-0.5)*pr.h); });
-    /* 上下两个端面圆盘（圆台的顶/底面也会被别的体切出交线） */
     [1,-1].forEach(function(sg){
-      grid(24, 5, function(u,v){
+      grid(36, 5, function(u,v){
         var th=u*Math.PI*2, rad=(sg>0?pr.rt:pr.r)*v;
         return cen.clone()
           .addScaledVector(ux, Math.cos(th)*rad)
@@ -5268,12 +5488,18 @@ function partSurfPatches(pr){
         .addScaledVector(uz, Math.sin(ph)*Math.sin(th)*pr.r);
     });
   } else if(k === "hemi"){
-    grid(36, 10, function(u,v){
+    grid(36, 12, function(u,v){
       var ph = v*Math.PI/2, th = u*Math.PI*2;
       return cen.clone()
         .addScaledVector(ux, Math.sin(ph)*Math.cos(th)*pr.r)
         .addScaledVector(ax, Math.cos(ph)*pr.r)
         .addScaledVector(uz, Math.sin(ph)*Math.sin(th)*pr.r);
+    });
+    grid(36, 6, function(u,v){                         // 半球平底圆盘（y=0，与球冠赤道共用 36 段圆周）
+      var th = u*Math.PI*2, rr = pr.r*v;
+      return cen.clone()
+        .addScaledVector(ux, Math.cos(th)*rr)
+        .addScaledVector(uz, Math.sin(th)*rr);
     });
   } else if(k === "box" || k === "cube"){
     var hw = (k==="cube") ? pr.a/2 : pr.w/2,
@@ -5281,7 +5507,7 @@ function partSurfPatches(pr){
         hd = (k==="cube") ? pr.a/2 : pr.d/2;
     [[0,hw],[0,-hw],[1,hh],[1,-hh],[2,hd],[2,-hd]].forEach(function(fa){
       var which = fa[0], sgn = fa[1];
-      grid(10, 10, function(u,v){
+      grid(16, 16, function(u,v){
         var a = (u-0.5)*2, b = (v-0.5)*2, p = new THREE.Vector3();
         if(which===0) p.set(sgn, a*hh, b*hd);
         else if(which===1) p.set(a*hw, sgn, b*hd);
@@ -5291,16 +5517,23 @@ function partSurfPatches(pr){
     });
   } else if(k === "slot"){
     var R0 = Math.max(pr.w, pr.d)/2, r0 = Math.max(2, R0*0.55);
-    [R0, r0].forEach(function(rad, ri){
+    [R0, r0].forEach(function(rad){
       grid(24, 6, function(u,v){
-        var a = Math.PI + u*Math.PI;               // 下半圆（开口朝 +Y）
+        var a = Math.PI + u*Math.PI;
         return cen.clone()
           .addScaledVector(ux, Math.cos(a)*rad)
           .addScaledVector(ax, Math.sin(a)*rad)
           .addScaledVector(uz, (v-0.5)*pr.d);
       });
     });
-    // 两个端面（半圆环）
+    [-1, 1].forEach(function(sgn){                     // 两条平唇（y=0，与内外弧及端帽共用边界）
+      grid(4, 6, function(u,v){
+        var rad = r0 + (R0 - r0)*u;
+        return cen.clone()
+          .addScaledVector(ux, sgn*rad)
+          .addScaledVector(uz, (v-0.5)*pr.d);
+      });
+    });
     [1,-1].forEach(function(sg){
       grid(24, 4, function(u,v){
         var a = Math.PI + u*Math.PI, rad = r0 + (R0-r0)*v;
@@ -5325,7 +5558,11 @@ function partSurfPatches(pr){
    由相邻单元共享（用边名做 key），单元内两两连接，天然得到正确的拓扑连通性，
    不再依赖任何距离阈值。最后按邻接表把边串成有序折线。 */
 function partSurfZeroChains(ia, insideFn){
-  return surfZeroChains(partSurfPatches(parts[ia]), insideFn);
+  var chains = surfZeroChains(partSurfPatches(parts[ia]), insideFn);
+  var pr = parts[ia];
+  var sc = Math.max(pr.r||0, pr.rt||0, pr.h||0, pr.w||0, pr.d||0, pr.a||0, 20);
+  var tol = Math.max(0.06, Math.min(0.8, sc * 0.015));
+  return stitchChains(chains, tol);
 }
 /* marching squares 的通用核心：patches = 若干张 (nv+1)×(nu+1) 点阵（同一张面内 u/v 网格），
    insideFn(P) 为 true 表示 P 在"另一对象"内部。返回一串有序折线。
@@ -5404,7 +5641,7 @@ function surfZeroChains(patches, insideFn){
         var list = adj[cur] || [], nx = null;
         for(var q2=0; q2<list.length; q2++){ if(list[q2] !== prev){ nx = list[q2]; break; } }
         if(!nx) break;
-        if(closed && nx === s) break;
+        if(closed && nx === s){ path.push(pts[s].clone()); break; }
         prev = cur; cur = nx;
         if(++guard > comp.length + 2) break;
       }
@@ -5462,9 +5699,14 @@ function insideSolidWorld(p){
 /* 把一条相贯线折线画成绿管，加入 partGroup（点击可看名称） */
 function addPartCurveChain(chain, cid){
   if(chain.length < 3) return 0;
+  var isClosed = (chain.length >= 4 && chain[0].distanceTo(chain[chain.length-1]) <= 0.15);
   chain = densifyPolyline(chain, 64);
-  var path = new THREE.CatmullRomCurve3(chain, false, "catmullrom", 0.08);
-  var tube = new THREE.Mesh(new THREE.TubeGeometry(path, Math.min(320, chain.length*4), 0.62, 8, false),
+  var curvePts = chain.slice();
+  if(isClosed && curvePts.length >= 4 && curvePts[0].distanceTo(curvePts[curvePts.length-1]) < 1e-4){
+    curvePts.pop();
+  }
+  var path = new THREE.CatmullRomCurve3(curvePts, isClosed, "catmullrom", 0.08);
+  var tube = new THREE.Mesh(new THREE.TubeGeometry(path, Math.min(320, curvePts.length*4), 0.62, 8, isClosed),
     new THREE.MeshBasicMaterial({color:0x6bffa0, transparent:true, opacity:0.98,
       depthTest:false, depthWrite:false}));
   tube.renderOrder = 1002; tube.userData.hlDecor = true;
@@ -5644,7 +5886,6 @@ function partInvOf(pr){
   _partInvCache[key] = c;
   return c;
 }
-function invalidatePartInvCache(){ _partInvCache = null; }
 function insidePartWorld(pr, p){
   var c = partInvOf(pr);
   return insidePartLocal(pr, p.clone().applyMatrix4(c.inv));
@@ -5880,22 +6121,19 @@ function ensureCurves(dragI){
   var lines = [];
   faces.forEach(function(f, k){
     if(k === dragI || !f.on) return;
-    var pts = conicPoints(f, 110);
-    var prev = null, seg = [];
-    function flush(){
-      if(seg.length > 1){
-        var g = new THREE.BufferGeometry().setFromPoints(seg);
-        var line = new THREE.Line(g, new THREE.LineBasicMaterial({color:0xffd166, transparent:true, opacity:0.9}));
-        line.userData.src = k;
-        group.add(line); lines.push(line);
+    var loops;
+    try{ loops = conicLoops(f, 110); }catch(_){ loops = []; }
+    loops.forEach(function(lp){
+      if(!lp.pts || lp.pts.length < 2) return;
+      var drawPts = lp.pts.slice();
+      if(lp.closed && drawPts[0].distanceTo(drawPts[drawPts.length-1]) > 1e-6){
+        drawPts.push(drawPts[0].clone());
       }
-      seg = [];
-    }
-    for(var i=0;i<pts.length;i++){
-      if(prev && prev.distanceTo(pts[i]) > 12) flush(); else seg.push(pts[i]);
-      prev = pts[i];
-    }
-    flush();
+      var g = new THREE.BufferGeometry().setFromPoints(drawPts);
+      var line = new THREE.Line(g, new THREE.LineBasicMaterial({color:0xffd166, transparent:true, opacity:0.9}));
+      line.userData.src = k;
+      group.add(line); lines.push(line);
+    });
   });
   return {group:group, lines:lines};
 }
@@ -5923,28 +6161,26 @@ function buildXlines(){
   var g = new THREE.Group();
   faces.forEach(function(f, k){
     if(!f.on) return;
-    var pts;
-    try{ pts = conicPoints(f, 180); }catch(_){ pts = []; }
-    if(!pts || pts.length < 2) return;
-    var seg = [pts[0]];
-    var flush = function(){
-      if(seg.length > 1){
-        var geo = new THREE.BufferGeometry().setFromPoints(seg);
-        var ln = new THREE.Line(geo, new THREE.LineBasicMaterial({
-          color:0xffc23d, transparent:true, opacity:0.98, depthTest:false, depthWrite:false }));
-        ln.renderOrder = 1004;
-        ln.userData.fi = k;
-        ln.userData.pts = seg.slice();
-        ln.userData.xline = true;
-        g.add(ln);
+    var loops;
+    try{ loops = conicLoops(f, 180); }catch(_){ loops = []; }
+    if(!loops || !loops.length) return;
+    loops.forEach(function(lp){
+      if(!lp.pts || lp.pts.length < 2) return;
+      var drawPts = lp.pts.slice();
+      if(lp.closed && drawPts[0].distanceTo(drawPts[drawPts.length-1]) > 1e-6){
+        drawPts.push(drawPts[0].clone());
       }
-      seg = [];
-    };
-    for(var i=1;i<pts.length;i++){
-      if(pts[i].distanceTo(pts[i-1]) > 14){ flush(); seg = [pts[i]]; }
-      else seg.push(pts[i]);
-    }
-    flush();
+      var geo = new THREE.BufferGeometry().setFromPoints(drawPts);
+      var ln = new THREE.Line(geo, new THREE.LineBasicMaterial({
+        color:0xffc23d, transparent:true, opacity:0.98, depthTest:false, depthWrite:false }));
+      ln.renderOrder = 1004;
+      ln.userData.fi = k;
+      ln.userData.pts = drawPts;
+      if(lp.classifyPts) ln.userData.classifyPts = lp.classifyPts.slice();
+      ln.userData.closed = !!lp.closed;
+      ln.userData.xline = true;
+      g.add(ln);
+    });
   });
   scene.add(g);
   xlineGroup = g;
@@ -7579,17 +7815,6 @@ document.getElementById("mode").addEventListener("change", function(e){
   refresh();
   updateHint();
 });
-/* "相贯线" 与 "点选保留部分" 冲突：把分块模式退回"显示全部" */
-function setModePickConflict(why){
-  mode = "all";
-  var ms = document.getElementById("mode"); if(ms) ms.value = "all";
-  pickRowEl.hidden = true;
-  pickSel = {};
-  refresh();
-  updateHint();
-  snapTipText(why === "curve" ? "已切回「显示全部」：相贯线与「点选保留部分」不能同时用"
-                              : "已切回「显示全部」", 2200);
-}
 pickAllBtn.addEventListener("click", function(){
   pickSel = {};
   /* 重新按默认规则算 sel（打孔挖掉的那块仍然默认不显示，和刚进模式时一致），
@@ -7905,7 +8130,7 @@ function curveAnyClickAt(e){
   if(!hit) return false;
   var it = hit.obj;
   if(it.kind === "curve") showCurveLabelTmp(it.cid, classifyCurve(it.pts));
-  else showXlineLabelTmp(it.line, classifyCurve(it.pts, true));
+  else showXlineLabelTmp(it.line, classifyCurve((it.line.userData && it.line.userData.classifyPts) || it.pts, true));
   return true;
 }
 document.getElementById("btnXline").addEventListener("click", function(){
@@ -8077,6 +8302,7 @@ document.getElementById("btnLock").addEventListener("click", function(){
 });
 
 function refresh(){
+  cyls.forEach(function(c){c._blSig=null;});
   buildVis();
   /* 问题3：点选隐藏时不要留着贯穿圆的高亮边线悬在半空。
      放在 refresh 里而不是只挂在 mode 的 change 事件上，
@@ -8324,6 +8550,7 @@ function recRestore(id){
 }
 /* 安卓系统返回键与页面返回使用同一流程。 */
 window.ConeLabBack=function(){
+  var drawing=document.getElementById("cmDrawing");if(drawing&&!drawing.hidden){cmDrawingClose();return true;}
   var rename=document.getElementById("cmRenameDlg"), del=document.getElementById("cmDeleteDlg"), save=document.getElementById("cmSaveDlg");
   if(rename && !rename.hidden){ cmCloseRename(); return true; }
   if(del && !del.hidden){ cmCloseDelete(); return true; }
@@ -8395,7 +8622,7 @@ function applyShape(name){
       点名字就把模型放进当前场景，和相贯体一样可拖、可吸附。
    ================================================================== */
 var CUSTOM_KEY = "coneLab.customModels.v1";
-var CUSTOM_MAX_TRIS = 12000;   // localStorage 通常只有 5MB：1.2 万三角面 + 2 位小数 ≈ 0.7MB/个
+var CUSTOM_MAX_TRIS = 60000;   // v33.85：完整保留网格；超限拒绝保存，存储配额不足沿用真实失败反馈
 var customModels = [];          // 库（全功能卡共用）：{id,name,owner,scope,ts,tris,geo:{p,n,c}}
 var placedCustom = [];          // 当前场景里的实例
 var customGroup = null;
@@ -8414,6 +8641,32 @@ function cmStorageRecord(r){
   if(G) rec.geo.g=G;
   return rec;
 }
+/* 本地存储只去重重复数值，不舍入 double，不删三角面；导出 JSON 仍用通用展开格式。 */
+function cmPackedRecord(r){
+  var out=cmStorageRecord(r);if(!out.geo.p || out.geo.p.length<4500 || !Array.isArray(out.geo.n) || out.geo.n.length!==out.geo.p.length)return out;
+  var values=[],map=Object.create(null),alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  function pack(arr){var text=[];arr.forEach(function(v){var k=String(v),i=map[k];if(i===undefined){i=values.length;values.push(v);map[k]=i;}
+    do{var digit=i%32;i=Math.floor(i/32);text.push(alphabet.charAt(digit+(i?32:0)));}while(i);
+  });return text.join("");}
+  var encoded={encoding:"indexed-f64-v2",count:out.geo.p.length,p:pack(out.geo.p),n:pack(out.geo.n),v:values,c:out.geo.c};if(out.geo.g)encoded.g=out.geo.g;
+  // 无重复的极端模型仍使用原格式，防止索引开销反而挤占容量。
+  if(JSON.stringify(encoded).length<JSON.stringify(out.geo).length)out.geo=encoded;return out;
+}
+function cmUnpackedRecord(r){
+  if(!r || !r.geo || !r.geo.encoding)return r;
+  var g=r.geo,v2=g.encoding==="indexed-f64-v2",count=v2?g.count:Array.isArray(g.p)?g.p.length:0;
+  if((!v2&&g.encoding!=="indexed-f64-v1") || !Array.isArray(g.v) || !Number.isInteger(count) || count>CUSTOM_MAX_TRIS*9 || count<9 || count%9 || g.v.length>count*2)return null;
+  if(!g.v.every(function(v){return typeof v==="number"&&isFinite(v);}))return null;
+  function unpack(a){var out=[];
+    if(!v2){if(!Array.isArray(a)||a.length!==count)return null;for(var i=0;i<a.length;i++){var n=a[i];if(typeof n!=="number"||n<0||n>=g.v.length||Math.floor(n)!==n)return null;out.push(g.v[n]);}return out;}
+    if(typeof a!=="string"||a.length>count*5)return null;var alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",n=0,shift=0;
+    for(var i=0;i<a.length;i++){var d=alphabet.indexOf(a.charAt(i));if(d<0||shift>20)return null;n+=(d&31)*Math.pow(2,shift);if(d&32){shift+=5;continue;}
+      if(n>=g.v.length||out.length>=count)return null;out.push(g.v[n]);n=0;shift=0;
+    }return shift||out.length!==count?null:out;
+  }
+  var p=unpack(g.p),n=unpack(g.n);if(!p||!n)return null;
+  var rec={};Object.keys(r).forEach(function(k){rec[k]=r[k];});rec.geo={p:p,n:n,c:g.c};if(g.g)rec.geo.g=g.g;return rec;
+}
 function cmLoad(){
   customModels = [];
   try{
@@ -8423,6 +8676,7 @@ function cmLoad(){
       return r && Object.keys(r).some(function(k){ return k.charAt(0)==="_"; });
     });
     if(arr && arr.length) arr.forEach(function(r){
+      r=cmUnpackedRecord(r);
       if(r && r.scope === "perm" && r.geo && Array.isArray(r.geo.p) &&
          r.geo.p.length >= 9 && r.geo.p.length % 9 === 0 && r.geo.p.length <= CUSTOM_MAX_TRIS*9 &&
          r.geo.p.every(function(v){ return typeof v === "number" && isFinite(v); })) {
@@ -8444,7 +8698,7 @@ function cmLoad(){
 function cmPersist(){
   try{
     if(!window.localStorage) return false;
-    localStorage.setItem(CUSTOM_KEY, JSON.stringify(customModels.filter(function(r){ return r.scope === "perm"; }).map(cmStorageRecord)));
+    localStorage.setItem(CUSTOM_KEY, JSON.stringify(customModels.filter(function(r){ return r.scope === "perm"; }).map(cmPackedRecord)));
     return true;
   }catch(e){
     cmToast("永久保存失败：手机存储空间不足，请删掉一些旧模型", 3600);
@@ -8518,8 +8772,10 @@ function cmShaderDiscard(u, p){
   }
   return false;
 }
+function cmCurveSegments(radius,sweep){var r=Math.abs(radius),a=sweep==null?Math.PI*2:Math.abs(sweep);if(!(r>0)||!isFinite(r))throw new Error("曲线半径无效");var step=2*Math.acos(Math.max(-1,Math.min(1,1-.01/r))),full=Math.max(64,Math.ceil((Math.PI*2/step)/4)*4);if(!isFinite(full)||full>4096)throw new Error("曲线尺寸超出精度上限，未保存");return Math.max(1,Math.ceil(full*a/(Math.PI*2)));}
 function cmTriList(geo){
   var out=[], pos=geo.attributes.position, idx=geo.getIndex();
+  if(geo.userData && geo.userData.cmPosition64){var raw=geo.userData.cmPosition64;pos={count:raw.length/3,getX:function(i){return raw[i*3];},getY:function(i){return raw[i*3+1];},getZ:function(i){return raw[i*3+2];}};}
   if(!pos) return out;
   var count=idx?idx.count:pos.count, i, k, t;
   for(i=0;i+2<count;i+=3){
@@ -8609,130 +8865,96 @@ function cmWeldTris(tris, tol){
   tris.forEach(function(t){ idx.push([find(t[0].p),find(t[1].p),find(t[2].p)]); });
   return {pts:pts, idx:idx};
 }
-/* 把平面上的一个开口环补成三角面（耳切；凸环等价于扇形）。
-   封盖外法向必须朝**被切掉的那一侧** = -pn（pn 是保留侧半空间 n·p-d>=0 的法向）。 */
-function cmCapLoop(pts, loop, pn, out){
-  var n=loop.length;
-  if(n<3) return;
-  var U=(Math.abs(pn.x)>0.9)?(new THREE.Vector3(0,1,0)):(new THREE.Vector3(1,0,0));
-  U.crossVectors(U,pn).normalize();
-  var V=new THREE.Vector3().crossVectors(pn,U).normalize();
-  var O=pts[loop[0]];
-  var P=[], j, a, b;
-  for(j=0;j<n;j++){
-    var q=pts[loop[j]].clone().sub(O);
-    P.push({ix:loop[j], u:q.dot(U), v:q.dot(V)});
-  }
-  var ar=0;
-  for(j=0;j<n;j++){ a=P[j]; b=P[(j+1)%n]; ar+=a.u*b.v-b.u*a.v; }
-  if(ar<0) P.reverse();
-  function cr(a,b,c){ return (b.u-a.u)*(c.v-a.v)-(b.v-a.v)*(c.u-a.u); }
-  function emit(t3){
-    var p0=pts[t3[0]], p1=pts[t3[1]], p2=pts[t3[2]];
-    var nr=new THREE.Vector3().subVectors(p1,p0).cross(new THREE.Vector3().subVectors(p2,p0));
-    if(nr.lengthSq()<1e-14) return;
-    if(nr.dot(pn)>0) out.push([{p:p0,n:null},{p:p2,n:null},{p:p1,n:null}]);
-    else             out.push([{p:p0,n:null},{p:p1,n:null},{p:p2,n:null}]);
-  }
-  /* ★ v33.80：凸环直接"从环心扇形三角化"。
-     耳切法对 60+ 边形的近似圆环会切出一串细长条：① 面积 <1e-6 的被 cmGeomData
-     当退化面丢掉（圆弧切面少掉几十片）；② 细条的第三点仍落在环上，离相邻侧面
-     只有零点几毫米 → cmSolidEdges 的折痕深度守卫（v33.76）把它判成"焊接噪声"，
-     于是**切口那一圈棱整圈画不出来**。环心作扇心后第三点离侧面有几十毫米，
-     切棱稳定可见，也不会有退化面。 */
-  var convex=true;
-  for(var c1=0;c1<P.length && convex;c1++){
-    var A1=P[(c1+P.length-1)%P.length], B1=P[c1], C1=P[(c1+1)%P.length];
-    if(cr(A1,B1,C1) <= 1e-9) convex=false;
-  }
-  if(convex && P.length>4){
-    var cu=0, cv=0;
-    P.forEach(function(q2){ cu+=q2.u; cv+=q2.v; });
-    cu/=P.length; cv/=P.length;
-    var cen=O.clone().add(U.clone().multiplyScalar(cu)).add(V.clone().multiplyScalar(cv));
-    pts.push(cen);
-    var ci=pts.length-1;
-    for(var j2=0;j2<P.length;j2++) emit([ci, P[j2].ix, P[(j2+1)%P.length].ix]);
-    return;
-  }
-  /* 非凸环：耳切，每次挑**面积最大**的合格耳（尽量少出细长条） */
-  var tri2=[], guard=0;
-  while(P.length>3 && guard++<400){
-    var best=-1, bestArea=1e-12;
-    for(var i=0;i<P.length;i++){
-      var A=P[(i+P.length-1)%P.length], B=P[i], C=P[(i+1)%P.length];
-      var ar3=cr(A,B,C);
-      if(ar3<=1e-10) continue;
-      var ok=true;
-      for(j=0;j<P.length;j++){
-        var Q=P[j];
-        if(Q===A || Q===B || Q===C) continue;
-        if(cr(A,B,Q)>=-1e-10 && cr(B,C,Q)>=-1e-10 && cr(C,A,Q)>=-1e-10){ ok=false; break; }
-      }
-      if(!ok) continue;
-      if(ar3>bestArea){ bestArea=ar3; best=i; }
-    }
-    if(best<0) break;
-    tri2.push([P[(best+P.length-1)%P.length].ix, P[best].ix, P[(best+1)%P.length].ix]);
-    P.splice(best,1);
-  }
-  if(P.length===3) tri2.push([P[0].ix,P[1].ix,P[2].ix]);
-  tri2.forEach(emit);
-}
 /* 把"被 planes 切开的三角汤"重新封成水密：找出落在裁剪平面上的开口环并补面。
    只在**裁剪平面**上封口 —— 网格自带的开口（例如空心体的内孔）不动。 */
+/* v33.86：在每一张裁剪平面上独立追踪边界，并按包含关系给轮廓分配内孔。
+   不能把套筒内外环分别填成圆盘，也不能把多张平面上的开口拼成一张扭曲面。 */
+/* v33.93：只合并裁剪平面上互补的边界端点，最多移动 0.0000005 mm。
+   先验证全部断点均有近邻配对；真正缺面仍交由封口流程拒绝，不能跨缺口补面。 */
+function cmSnapCutEnds(pts,idx,pl,tol){
+  var edges={},balance={};
+  idx.forEach(function(a){for(var k=0;k<3;k++){var u=a[k],v=a[(k+1)%3];if(u===v||Math.abs(pl.distanceToPoint(pts[u]))>2e-7||Math.abs(pl.distanceToPoint(pts[v]))>2e-7)continue;var key=Math.min(u,v)+'|'+Math.max(u,v);if(!edges[key])edges[key]={u:u,v:v,n:0};edges[key].n++;}});
+  Object.keys(edges).forEach(function(k){var e=edges[k];if(e.n!==1)return;balance[e.u]=(balance[e.u]||0)+1;balance[e.v]=(balance[e.v]||0)-1;});
+  var starts=[],ends=[];Object.keys(balance).forEach(function(k){for(var n=balance[k];n>0;n--)starts.push(+k);for(var n=balance[k];n<0;n++)ends.push(+k);});
+  if(!starts.length||starts.length>256||ends.length>256)return idx;
+  var pairs=[];starts.forEach(function(a){ends.forEach(function(b){var d=pts[a].distanceToSquared(pts[b]);if(d<=tol*tol)pairs.push({a:a,b:b,d:d});});});pairs.sort(function(a,b){return a.d-b.d;});
+  var used={},aliases={},matched=[];pairs.forEach(function(e){if(used[e.a]||used[e.b])return;used[e.a]=used[e.b]=true;aliases[e.b]=e.a;matched.push(e);});
+  if(starts.length!==ends.length||matched.length!==starts.length)return idx;
+  matched.forEach(function(e){pts[e.a]=pts[e.a].clone().add(pts[e.b]).multiplyScalar(.5);});
+  return idx.map(function(a){return a.map(function(i){return aliases[i]==null?i:aliases[i];});}).filter(function(a){return a[0]!==a[1]&&a[1]!==a[2]&&a[2]!==a[0];});
+}
+
 function cmSealCut(tris, planes, tol){
-  var out=tris.slice();
-  if(!tris.length || !planes || !planes.length) return out;
-  var w=cmWeldTris(tris,tol), pts=w.pts, idx=w.idx;
-  var dir={}, i, k;
-  idx.forEach(function(a){
-    for(k=0;k<3;k++){
-      var u=a[k], v=a[(k+1)%3];
-      if(u===v) continue;
-      var e=u+"|"+v;
-      dir[e]=(dir[e]||0)+1;
-    }
-  });
-  var nxt={}, starts=[];
-  for(var e2 in dir){
-    var sp=e2.split("|"), u2=+sp[0], v2=+sp[1];
-    var f1=dir[e2], f2=dir[v2+"|"+u2]||0;
-    if(f1>f2){
-      if(!nxt[u2]){ nxt[u2]=[]; starts.push(u2); }
-      for(i=0;i<f1-f2;i++) nxt[u2].push(v2);
-    }
-  }
-  var loops=[], guard=0;
-  starts.forEach(function(s0){
-    var g2=0;
-    while(nxt[s0] && nxt[s0].length && g2++<32 && guard++<3000){
-      var loop=[s0], u=s0, ok=false, step=0;
-      while(step++<512){
-        var arr=nxt[u];
-        if(!arr || !arr.length) break;
-        var v=arr.pop();
-        if(v===s0){ ok=true; break; }
-        loop.push(v);
-        u=v;
+  var out=tris.filter(function(t){return cmTriArea2(t)>1e-12;});
+  if(!out.length || !planes || !planes.length) return out;
+  // v33.92：先补齐 BSP 长短共边节点；侧壁和封面必须使用同一份双精度顶点。
+  // 不能只在追环时粗焊接封面，留下侧壁上的原坐标，否则连续切割会断环。
+  out=cmConformTris(out).filter(function(t){return !planes.some(function(pl){
+    // 保留正半空间时，法向朝正侧的共面外壁只剩零厚度，不能留成重叠薄片。
+    return t.every(function(v){return Math.abs(pl.distanceToPoint(v.p))<=1e-9;}) &&
+      new THREE.Vector3().subVectors(t[1].p,t[0].p).cross(new THREE.Vector3().subVectors(t[2].p,t[0].p)).dot(pl.normal)>0;
+  });});
+  if(!out.length)return out;
+  var w=cmWeldTris(out,tol),pts=w.pts,idx=w.idx.filter(function(a){return a[0]!==a[1]&&a[1]!==a[2]&&a[2]!==a[0];});
+  planes.forEach(function(pl){idx=cmSnapCutEnds(pts,idx,pl,1e-6);});
+  out=idx.map(function(a){return a.map(function(i){return {p:pts[i],n:null};});});
+  planes.forEach(function(pl){
+    var edges={},next={};
+    idx.forEach(function(a){for(var k=0;k<3;k++){
+      var u=a[k],v=a[(k+1)%3];if(u===v)continue;
+      if(Math.abs(pl.distanceToPoint(pts[u]))>tol*2 || Math.abs(pl.distanceToPoint(pts[v]))>tol*2)continue;
+      var key=Math.min(u,v)+"|"+Math.max(u,v);
+      if(!edges[key])edges[key]={u:u,v:v,n:0};edges[key].n++;
+    }});
+    Object.keys(edges).forEach(function(k){var e=edges[k];if(e.n!==1)return;(next[e.u]||(next[e.u]=[])).push(e.v);});
+    var loops=[];
+    Object.keys(next).forEach(function(k){var st=+k;
+      while(next[st]&&next[st].length){var loop=[st],u=st,closed=false;
+        for(var guard=0;guard<pts.length+1;guard++){var a=next[u];if(!a||!a.length)break;u=a.pop();if(u===st){closed=true;break;}loop.push(u);}
+        if(!closed)throw new Error("切口边界存在缺口，未保存；请检查原模型是否有缺面或重叠面");
+        // 点接触的多个截面可共享顶点；把回折路径拆成简单环后再判断内外孔。
+        var path=[],seen={};loop.concat([st]).forEach(function(v){
+          if(seen[v]!=null){var at=seen[v],ring=path.slice(at);if(ring.length>=3)loops.push(ring);
+            path.slice(at+1).forEach(function(x){delete seen[x];});path.length=at+1;
+          }else {seen[v]=path.length;path.push(v);}
+        });
       }
-      if(ok && loop.length>=3) loops.push(loop);
-      else break;
-    }
+    });
+    if(!loops.length)return;
+    var N=pl.normal.clone().normalize(),U=new THREE.Vector3(1,0,0);
+    if(Math.abs(N.x)>.8)U.set(0,1,0);U.addScaledVector(N,-U.dot(N)).normalize();
+    var V=new THREE.Vector3().crossVectors(N,U),O=pts[loops[0][0]];
+    var rings=loops.map(function(ids){var q=ids.map(function(i){var p=pts[i].clone().sub(O);return new THREE.Vector2(p.dot(U),p.dot(V));});
+      var area=0;q.forEach(function(p,i){var b=q[(i+1)%q.length];area+=p.x*b.y-b.x*p.y;});return {ids:ids,q:q,area:Math.abs(area/2),parent:-1,depth:0};});
+    function contains(poly,p){var yes=false;for(var i=0,j=poly.length-1;i<poly.length;j=i++){
+      var a=poly[i],b=poly[j];if((a.y>p.y)!==(b.y>p.y)&&p.x<(b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x)yes=!yes;
+    }return yes;}
+    rings.forEach(function(r,i){var best=Infinity;rings.forEach(function(b,j){if(i!==j&&b.area>r.area+1e-10&&b.area<best&&contains(b.q,r.q[0])){r.parent=j;best=b.area;}});});
+    rings.forEach(function(r){for(var p=r.parent,g=0;p>=0&&g++<rings.length;p=rings[p].parent)r.depth++;});
+    rings.forEach(function(r,i){if(r.depth%2)return;
+      var holes=rings.filter(function(b){return b.parent===i&&b.depth===r.depth+1;}),points=r.ids.slice();holes.forEach(function(h){points=points.concat(h.ids);});
+      var caps=THREE.ShapeUtils.triangulateShape(r.q.slice(),holes.map(function(h){return h.q.slice();}));
+      function emit(a,b,c){var cr=new THREE.Vector3().subVectors(b,a).cross(new THREE.Vector3().subVectors(c,a));
+        if(cr.length()<=1e-12)return;
+        out.push(cr.dot(N)>0?[{p:a,n:null},{p:c,n:null},{p:b,n:null}]:[{p:a,n:null},{p:b,n:null},{p:c,n:null}]);}
+      caps.forEach(function(t){var vs=t.map(function(i){return pts[points[i]];}),border=[];
+        // Earcut 可以跳过共线顶点；补回边界顶点，避免封盖与侧壁形成 T 结点假棱。
+        for(var e=0;e<3;e++){var a=vs[e],b=vs[(e+1)%3],ab=b.clone().sub(a),ll=ab.lengthSq(),on=[];border.push(a);
+          if(ll>1e-16)points.forEach(function(id){var p=pts[id],s=p.clone().sub(a).dot(ab)/ll;
+            if(s>1e-8 && s<1-1e-8 && p.distanceToSquared(a.clone().addScaledVector(ab,s))<1e-14)on.push({p:p,s:s});});
+          on.sort(function(a,b){return a.s-b.s;});on.forEach(function(x){if(x.p.distanceToSquared(border[border.length-1])>1e-16)border.push(x.p);});
+        }
+        if(border.length===3)emit(vs[0],vs[1],vs[2]);
+        else {var center=vs[0].clone().add(vs[1]).add(vs[2]).multiplyScalar(1/3);border.forEach(function(p,i){emit(center,p,border[(i+1)%border.length]);});}
+      });
+    });
   });
-  loops.forEach(function(loop){
-    var pl=null, pj, j;
-    for(pj=0;pj<planes.length;pj++){
-      var good=true;
-      for(j=0;j<loop.length;j++){
-        if(Math.abs(planes[pj].distanceToPoint(pts[loop[j]]))>0.08){ good=false; break; }
-      }
-      if(good){ pl=planes[pj]; break; }
-    }
-    if(!pl) return;                       // 不在工程面上 → 不是切割造成的开口
-    cmCapLoop(pts, loop, pl.normal, out);
-  });
-  return out;
+  // 封面三角化可能跳过共线点；同步补回侧壁和封面的共边节点。
+  return cmConformTris(out);
+}
+function cmClipClosed(tris,planes){
+  for(var i=0;i<planes.length&&tris.length;i++)tris=cmSealCut(cmClipTriangles(tris,[planes[i]]),[planes[i]],1e-7);
+  return tris;
 }
 /* 工程面的半空间平面（与 rebuildCells 里 c.planes 的前 act.length 项同一套语义） */
 function cmPickFacePlanes(pk, act){
@@ -8758,39 +8980,131 @@ function cmPickShellMeshOf(key){
 /* 点选模式：把"保留下来的材料"重建成若干**闭合实体**，返回 [{tris, cells}]。
    返回 null = 有贯穿体（圆柱/方孔）参与 → 交回旧的"分块网格 + 封盖"路线
    （贯穿体的切口是着色器按圆柱丢弃的，平面裁剪 + 平面封口复现不了）。 */
-function cmPickBakeSolids(){
-  var act=activeFaceData();
-  var bodies={}, order=[], hasCyl=false;
-  cells.forEach(function(c){
-    if(!c || c.sel===false) return;
-    var pk=parseCellKey(c.key);
-    if(pk.cm && Object.keys(pk.cm).length){ hasCyl=true; return; }
-    var bk=(c.ownerPart!=null)?("p"+c.ownerPart)
-          :(c.ownerPe?("m"+((c.ownerPe._id!=null)?c.ownerPe._id:"0")):"main");
-    var b=bodies[bk];
-    if(!b){ b=bodies[bk]={bk:bk,sigs:{},order:[]}; order.push(b); }
-    var ids=Object.keys(pk.fm).sort(function(x,y){ return (+x)-(+y); });
-    var sig=ids.map(function(id){ return id+":"+(pk.fm[id]?1:0); }).join(",");
-    if(!b.sigs[sig]){ b.sigs[sig]={pk:pk,cells:[]}; b.order.push(sig); }
-    b.sigs[sig].cells.push(c);
-  });
-  if(hasCyl) return null;
-  var out=[];
-  order.forEach(function(b){
-    b.order.forEach(function(sig){
-      var S=b.sigs[sig], mesh=cmPickShellMeshOf(S.cells[0].key);
-      if(!mesh || !mesh.geometry) return;
-      var planes=cmPickFacePlanes(S.pk, act);
-      var tris=cmTriList(mesh.geometry);
-      if(!tris.length) return;
-      var M=mesh.matrixWorld;
-      if(M) tris.forEach(function(t){ t.forEach(function(v){ v.p.applyMatrix4(M); }); });
-      if(planes.length) tris=cmClipTriangles(tris, planes);
-      tris=cmSealCut(tris, planes, 1e-4);
-      if(tris.length) out.push({tris:tris, cells:S.cells});
+/* 保存使用原始坐标；Float32 只供 GPU 显示，避免反复保存逐次丢精度。 */
+function cmMeshTris(mesh){
+  var tris=cmTriList(mesh.geometry),M=mesh.matrixWorld;
+  if(M)tris.forEach(function(t){t.forEach(function(v){v.p.applyMatrix4(M);});});
+  return tris.filter(function(t){return cmTriArea2(t)>1e-12;});
+}
+function cmCSGFromTris(tris){
+  var C=window.ConeLabCSG,polys=[];
+  tris.forEach(function(t){var a=t[0].p,b=t[1].p,c=t[2].p,n=new THREE.Vector3().subVectors(b,a).cross(new THREE.Vector3().subVectors(c,a));
+    if(n.length()<=1e-12)return;n.normalize();var N=new C.Vector(n);
+    polys.push(new C.Polygon(t.map(function(v){return new C.Vertex(new C.Vector(v.p),N);})));});
+  return C.fromPolygons(polys);
+}
+/* BSP 多边形扇形剖分后，长边与短边必须共享全部节点，保证再次裁切可闭合追环。
+   使用已有双精度节点补齐共边；1e-7 邻域复用同一节点，跨桶也检查近重合点。
+   只消除该容差内的零宽回折，不作曲面抽样或十进制舍入。 */
+function cmConformTris(tris){
+  var tol=1e-7,points=[],bins={},ids=[];
+  function vertex(p){var x=Math.floor(p.x/tol),y=Math.floor(p.y/tol),z=Math.floor(p.z/tol);
+    for(var dx=-1;dx<=1;dx++)for(var dy=-1;dy<=1;dy++)for(var dz=-1;dz<=1;dz++){var near=bins[(x+dx)+","+(y+dy)+","+(z+dz)]||[];for(var j=0;j<near.length;j++)if(points[near[j]].distanceToSquared(p)<=tol*tol)return near[j];}
+    var i=points.length,k=x+","+y+","+z;points.push(p);(bins[k]||(bins[k]=[])).push(i);return i;}
+  tris.forEach(function(t){ids.push(t.map(function(v){return vertex(v.p);}));});
+  function tree(is,depth){if(!is.length)return null;var axis=depth%3;is.sort(function(a,b){return points[a].getComponent(axis)-points[b].getComponent(axis);});var m=is.length>>1;return {id:is[m],axis:axis,left:tree(is.slice(0,m),depth+1),right:tree(is.slice(m+1),depth+1)};}
+  var kd=tree(points.map(function(_,i){return i;}),0),cache={};
+  function edge(a,b){var key=Math.min(a,b)+"|"+Math.max(a,b),cached=cache[key];if(cached)return a<b?cached:cached.slice().reverse();
+    var ia=Math.min(a,b),ib=Math.max(a,b),A=points[ia],B=points[ib],D=B.clone().sub(A),ll=D.lengthSq(),lo=[],hi=[],cuts=[{t:0,id:ia},{t:1,id:ib}];
+    for(var k=0;k<3;k++){lo[k]=Math.min(A.getComponent(k),B.getComponent(k))-tol;hi[k]=Math.max(A.getComponent(k),B.getComponent(k))+tol;}
+    function visit(n){if(!n)return;var P=points[n.id],axis=n.axis,p=P.getComponent(axis);
+      if(n.id!==ia&&n.id!==ib&&P.x>=lo[0]&&P.x<=hi[0]&&P.y>=lo[1]&&P.y<=hi[1]&&P.z>=lo[2]&&P.z<=hi[2]){var t=P.clone().sub(A).dot(D)/ll;if(t>1e-10&&t<1-1e-10&&P.distanceToSquared(A.clone().addScaledVector(D,t))<=tol*tol)cuts.push({t:t,id:n.id});}
+      if(lo[axis]<=p)visit(n.left);if(hi[axis]>=p)visit(n.right);
+    }if(ll>tol*tol)visit(kd);cuts.sort(function(a,b){return a.t-b.t;});var out=[];cuts.forEach(function(c){if(!out.length||points[c.id].distanceToSquared(points[out[out.length-1]])>tol*tol)out.push(c.id);});cache[key]=out;return a<b?out:out.slice().reverse();
+  }
+  /* v33.88：补节点偏差最多 tol；剖分高度不足 2*tol 的片没有可靠法向。 */
+  var out=[];tris.forEach(function(t,i){var border=[],ix=ids[i];for(var k=0;k<3;k++){var cut=edge(ix[k],ix[(k+1)%3]);for(var j=0;j+1<cut.length;j++)border.push(points[cut[j]]);}
+    if(ix[0]===ix[1]||ix[1]===ix[2]||ix[2]===ix[0])return;
+    if(border.length===3){out.push(border.map(function(p){return {p:p,n:null};}));return;}var center=t[0].p.clone().add(t[1].p).add(t[2].p).multiplyScalar(1/3);
+    border.forEach(function(p,k){var nt=[{p:center,n:null},{p:p,n:null},{p:border[(k+1)%border.length],n:null}];var u=nt[1].p.clone().sub(nt[0].p),v=nt[2].p.clone().sub(nt[0].p),area=u.clone().cross(v).length(),edge=Math.max(u.length(),v.length(),nt[2].p.distanceTo(nt[1].p));if(area>Math.max(1e-12,2*tol*edge))out.push(nt);});
+  });return out;
+}
+function cmCSGTris(solid){
+  var out=[];solid.toPolygons().forEach(function(pg){var v=pg.vertices;
+    for(var j=1;j+1<v.length;j++){var t=[v[0],v[j],v[j+1]].map(function(q){return {p:new THREE.Vector3(q.pos.x,q.pos.y,q.pos.z),n:null};});if(cmTriArea2(t)>1e-12)out.push(t);}
+  });return cmConformTris(out);
+}
+function cmCutterTris(c,reach){
+  var g,P=cylPoint(c),A=cylAxis(c).clone().normalize(),B=planeBasis(A),e=cylAxisExtent(c);
+  var lo=e.tBot==null?-reach:e.tBot,hi=e.tTop==null?reach:e.tTop;
+  if(PUNCH_SHAPES[c.shape]){
+    if(c.shape==="cyl")g=new THREE.CylinderGeometry(c.r,c.r,hi-lo,cmCurveSegments(c.r),1,false);
+    else {var h=cutHalf(c);g=new THREE.BoxGeometry(h.hw*2,hi-lo,h.hh*2);}
+    var Q=new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,1,0),A);
+    if(c.shape!=="cyl")Q.setFromRotationMatrix(new THREE.Matrix4().makeBasis(B.U,A,B.V.clone().negate()));
+    g.applyQuaternion(Q);g.translate(P.x+A.x*(lo+hi)/2,P.y+A.y*(lo+hi)/2,P.z+A.z*(lo+hi)/2);
+    var t=cmTriList(g);g.dispose();return t;
+  }
+  for(var i=0;i<cyls.length;i++)if(cyls[i]===c&&cylVis[i]&&cylVis[i].bodyMesh)return cmMeshTris(cylVis[i].bodyMesh);
+  throw new Error("无法重建该贯穿体，未保存");
+}
+/* v33.94：同一原实体的完整保留区域只删除双方共享的工程面封盖，再补齐共边节点。
+   保留侧的互补半空间已经证明内部封盖不属于材料边界，无须再次交给 BSP 布尔。
+   BSP 的 1e-5 共面判定会在细长交线处遗留重叠片/微缝；不能靠删细三角形修复。
+   仅适用于单壳源、完整区域且无贯穿孔布尔的路径；其它实体继续按原并集语义保存。 */
+function cmJoinRetainedCells(solids,act){
+  var by={},rest=[];
+  solids.forEach(function(s){if(!s.seam){rest.push(s);return;}var key=s.seam.owner;(by[key]||(by[key]=[])).push(s);});
+  Object.keys(by).forEach(function(key){
+    var list=by[key],lookup={},visited={};
+    function signature(pk,flip){return act.map(function(o){return +(o.id===flip?!pk.fm[o.id]:!!pk.fm[o.id]);}).join('');}
+    list.forEach(function(s){lookup[signature(s.seam.pk)]=s;});
+    list.forEach(function(seed){
+      var seedKey=signature(seed.seam.pk);if(visited[seedKey])return;
+      var component=[seed];visited[seedKey]=true;
+      for(var k=0;k<component.length;k++)act.forEach(function(o){
+        var next=signature(component[k].seam.pk,o.id);
+        if(lookup[next]&&!visited[next]){visited[next]=true;component.push(lookup[next]);}
+      });
+      if(component.length===1){rest.push(seed);return;}
+      var joined=[],cells=[];
+      component.forEach(function(s){
+        var seam=s.seam,internal=seam.planes.filter(function(pl,i){return !!lookup[signature(seam.pk,act[i].id)];});
+        s.tris.forEach(function(t){if(!internal.some(function(pl){return t.every(function(v){return Math.abs(pl.distanceToPoint(v.p))<1e-9;});}))joined.push(t);});
+        cells=cells.concat(s.cells);
+      });
+      rest.push({tris:cmConformTris(joined),cells:cells});
     });
-  });
-  return out;
+  });return rest;
+}
+
+function cmPickBakeSolids(){
+  var act=activeFaceData(),ps=activeParts(),ms=activeCustomBodies(),cs=activeCyls(),groups={},out=[],cache={},pieces={};
+  function owner(c){return c.ownerPart!=null?"p"+ps[c.ownerPart]._id:c.ownerPe?"m"+c.ownerPe._id:"main";}
+  function source(c){var k=owner(c);if(!cache[k]){var tris=[],ids=null;
+    if(c.ownerPart!=null){var pr=ps[c.ownerPart],g=partGeoOf(pr);g.applyMatrix4(partMatrix(pr));tris=cmTriList(g);g.dispose();}
+    else if(c.ownerPe){tris=cmMeshTris(c.ownerPe.mesh);ids=c.ownerPe.mesh.geometry.userData.cmGroups;}
+    else if(cmMainGeoUsable()){tris=cmTriList(geo);if(flipped)tris.forEach(function(t){t.forEach(function(v){v.p.applyAxisAngle(new THREE.Vector3(0,0,1),Math.PI);});});}
+    var by={};tris.forEach(function(t,i){var id=ids?ids[i]:0;(by[id]||(by[id]=[])).push(t);});
+    pieces[k]=Object.keys(by).map(function(id){return by[id];});cache[k]=tris;
+  }return cache[k];}
+  function clipped(c,planes){source(c);return pieces[owner(c)].map(function(t){return cmClipClosed(t,planes);}).filter(function(t){return t.length;});}
+  function unite(list){var result=null;list.forEach(function(t){var x=cmCSGFromTris(t);result=result?result.union(x):x;});return result;}
+  cells.forEach(function(c){if(!source(c).length)return;var pk=parseCellKey(c.key),sig=Object.keys(pk.fm).sort().map(function(k){return k+":"+(pk.fm[k]?1:0);}).join(",");(groups[sig]||(groups[sig]=[])).push(c);});
+  Object.keys(groups).forEach(function(k){if(!out)return;var all=groups[k],sel=all.filter(function(c){return c.sel!==false;});if(!sel.length)return;
+    // 整个工程面区域保留时，不把部件端面等辅助分区烘成永久裂缝。
+    if(sel.length===all.length){var seen={};sel.forEach(function(c){var key=owner(c);if(seen[key])return;seen[key]=true;
+      var holes=cs.filter(function(cut){return cut.hole&&!sel.some(function(q){return parseCellKey(q.key).cm[cut._id]===3;});});
+      if(holes.length&&!window.ConeLabCSG){out=null;return;}
+      clipped(c,cmPickFacePlanes(parseCellKey(c.key),act)).forEach(function(t){
+        if(holes.length){var reach=1000;t.forEach(function(tr){tr.forEach(function(v){reach=Math.max(reach,v.p.length()*4+100);});});
+          var solid=cmCSGFromTris(t);holes.forEach(function(cut){solid=solid.subtract(cmCSGFromTris(cmCutterTris(cut,reach)));});t=cmCSGTris(solid);}
+        if(t.length&&out)out.push({tris:t,cells:[c],seam:!holes.length&&pieces[key].length===1?{owner:key,pk:parseCellKey(c.key),planes:cmPickFacePlanes(parseCellKey(c.key),act)}:null});});});return;}
+    // 独立测试可不加载 CSG；完整 App 始终加载精确实体运算。
+    if(!window.ConeLabCSG){out=null;return;}
+    var reach=1000;sel.forEach(function(c){source(c).forEach(function(t){t.forEach(function(v){reach=Math.max(reach,v.p.length()*4+100);});});});
+    function partSolid(pr){var key="part"+pr._id;if(cache[key])return cache[key];var g=partGeoOf(pr);g.applyMatrix4(partMatrix(pr));var x=cmCSGFromTris(cmTriList(g));g.dispose();return cache[key]=x;}
+    function customSolid(pe){var key="custom"+pe._id;if(cache[key])return cache[key];var c={ownerPe:pe};source(c);return cache[key]=unite(pieces[owner(c)]);}
+    function cutter(c){var key="cutter"+c._id;return cache[key]||(cache[key]=cmCSGFromTris(cmCutterTris(c,reach)));}
+    sel.forEach(function(c){var pk=parseCellKey(c.key),planes=(c.planes||[]).map(function(p){var q=p.clone();q.constant-=CLIP_EPS;return q;});
+      var solid=unite(clipped(c,planes)),own=owner(c);if(!solid)return;
+      function apply(other,inside){if(!other || !solid.toPolygons().length)return;solid=inside?solid.intersect(other):solid.subtract(other);}
+      ps.forEach(function(pr){if(own==="p"+pr._id)return;var code=pk.pm[pr._id];if(code===3||code===0)apply(partSolid(pr),code===3);});
+      ms.forEach(function(pe){if(own!=="m"+pe._id)apply(customSolid(pe),!!pk.gm[pe._id]);});
+      cs.forEach(function(cut){var code=pk.cm[cut._id];if(code===3||code===0)apply(cutter(cut),code===3);});
+      var result=cmCSGTris(solid);if(result.length)out.push({tris:result,cells:[c]});
+    });
+  });return out?cmJoinRetainedCells(out,act):out;
 }
 function cmMixVert(a,b){ return {p:a.p.clone().add(b.p).multiplyScalar(0.5), n:null}; }
 /* v33.85：烘焙"形状丢弃"的**自适应细化**。
@@ -8806,7 +9120,7 @@ function cmMixVert(a,b){ return {p:a.p.clone().add(b.p).multiplyScalar(0.5), n:n
    代价只落在形状边界那一圈（实测单孔 ~+300 面），不影响整体面数。 */
 var CM_BAKE_TOL = 0.9;      // 细化到 0.9mm：孔口多边形误差 < 0.45mm
 var CM_BAKE_DEPTH = 7;      // 二分层数上限（由"边长 ≤ TOL"决定实际层数，这里只兜底防跑飞）
-/* 面数随孔数增长很快（一个 Φ14 孔在圆台侧面就要 ~6000 面）。存盘上限 12000，
+/* 面数随孔数增长很快（一个 Φ14 孔在圆台侧面就要 ~6000 面）。旧版存盘上限 12000，
    而被 cmGeomData 的**等间隔抽样**降面会把孔重新填上。所以这里按面数分档把容差放大：
    孔永远保持"开着"，只是孔口多边形粗一点（≤2~3mm），绝不回到"没有孔"。 */
 var CM_BAKE_SOFT = [3600, 6200, 8200];
@@ -9098,9 +9412,6 @@ function cmBakeShellSources(){
   }
   return out;
 }
-function cmBakeSources(){
-  return cmBakeSourceList().map(function(s){ return s.m; });
-}
 /* v33.79：烘焙源 + "每块实体"分组。
    拼装出来的模型是**好几个闭合实体摆在一起**：放置后做点选/体素裁剪时，
    体内判定必须"每块实体各自数射线奇偶、任意一块在体内即算材料（union）"。
@@ -9160,9 +9471,9 @@ function cmBakeTriangles(outGroups){
   /* v33.80：点选模式下先把"保留材料"重建成闭合实体（见 cmPickBakeSolids 注释）。
      重建成功 → 不再收分块网格；返回 null（有贯穿体）→ 完全走旧路线。 */
   if(mode==="pick" && cellGroup && cells.length){
-    try{ pickSolids=cmPickBakeSolids(); }catch(_){ pickSolids=null; }
+    pickSolids=cmPickBakeSolids();
   }
-  if(pickSolids && pickSolids.length){
+  if(pickSolids){
     pickSolids.forEach(function(sol){
       var g=nextG++;
       for(var i2=0;i2<sol.tris.length;i2++){
@@ -9170,14 +9481,22 @@ function cmBakeTriangles(outGroups){
         if(outGroups) outGroups[all.length-1]=g;
       }
     });
-    srcs=cmBakeSourceList({skipCells:true, startG:nextG});
+    // 精确实体已包含切面、内孔及孔底，显示用偏移封盖/孔壁不能再重复收集。
+    srcs=cmBakeShellSources().map(function(m){return {m:m,g:nextG++};});
+    if(coneF && coneF.visible && !cells.some(function(c){return c.ownerPart==null&&!c.ownerPe;}))srcs.push({m:coneF,g:0});
   } else {
     srcs=cmBakeSourceList();
   }
-  srcs.forEach(function(src){
+  srcs.forEach(function(src){nextG=Math.max(nextG,src.g+1);});
+  var expanded=[];
+  srcs.forEach(function(src){var ids=src.m.geometry&&src.m.geometry.userData.cmGroups;
+    if(!ids){expanded.push(src);return;}var pieces={};cmTriList(src.m.geometry).forEach(function(t,i){var key="g"+ids[i];(pieces[key]||(pieces[key]=[])).push(t);});
+    Object.keys(pieces).forEach(function(k){expanded.push({m:src.m,g:nextG++,tris:pieces[k]});});
+  });
+  expanded.forEach(function(src){
     var m=src.m, geo=m.geometry, mat=m.material;
     if(!geo || !geo.attributes || !geo.attributes.position) return;
-    var tris=cmTriList(geo);
+    var tris=src.tris||cmTriList(geo);
     if(!tris.length) return;
     var M=m.matrixWorld;
     if(M) tris.forEach(function(t){ t.forEach(function(v){ v.p.applyMatrix4(M); }); });
@@ -9193,10 +9512,95 @@ function cmBakeTriangles(outGroups){
   return all;
 }
 /* 烘焙 + 转成存盘格式（带实体分组）。按钮/公开接口都走这里。 */
+/* 多个实体保存为材料并集：删除相互埋藏的表面和共面内接缝。
+   只运算包围盒相交的连通簇；分离的实体保留分组，单实体不重新布尔。 */
+function cmUnionTriangles(tris,groups){
+  if(!window.ConeLabCSG || !groups || groups.length!==tris.length)return {tris:tris,groups:groups};
+  var by={},nodes=[];
+  tris.forEach(function(t,i){var key="g"+groups[i],n=by[key];if(!n){n=by[key]={tris:[],lo:[Infinity,Infinity,Infinity],hi:[-Infinity,-Infinity,-Infinity]};nodes.push(n);}n.tris.push(t);
+    t.forEach(function(v){var p=[v.p.x,v.p.y,v.p.z];for(var j=0;j<3;j++){n.lo[j]=Math.min(n.lo[j],p[j]);n.hi[j]=Math.max(n.hi[j],p[j]);}});});
+  if(nodes.length<2)return {tris:tris,groups:groups};
+  var parents=nodes.map(function(_,i){return i;});function find(i){while(parents[i]!==i){parents[i]=parents[parents[i]];i=parents[i];}return i;}
+  for(var i=0;i<nodes.length;i++)for(var j=0;j<i;j++){var hit=true;for(var k=0;k<3;k++)if(nodes[i].lo[k]>nodes[j].hi[k]+1e-5||nodes[j].lo[k]>nodes[i].hi[k]+1e-5)hit=false;if(hit)parents[find(i)]=find(j);}
+  var clusters={};nodes.forEach(function(n,i){var key=find(i);(clusters[key]||(clusters[key]=[])).push(n);});
+  var out=[],gs=[],gid=0;
+  Object.keys(clusters).forEach(function(key){var list=clusters[key],ts=list[0].tris;
+    if(list.length>1){var solid=cmCSGFromTris(ts);for(var i=1;i<list.length;i++)solid=solid.union(cmCSGFromTris(list[i].tris));ts=cmCSGTris(solid);}
+    ts.forEach(function(t){out.push(t);gs.push(gid);});gid++;
+  });return {tris:out,groups:gs};
+}
+/* v33.87：旧记录可能只有多壳网格、没有有效 g。只有证明每个壳闭合且绕向
+   一致后才恢复分组；负体积壳是空腔，必须归属包住它的正壳，不能当实体并掉。
+   邻接容差只用于识别节点，不移动旧坐标；不闭合/归属不明时保持原数据。 */
+function cmInferShellGroups(input){
+  var tol=1e-7;
+  function topology(ts){
+    var vertices={},points=[],edges={},triEdges=[],adj=ts.map(function(){return [];});
+    function vid(p){var key=[Math.round(p.x/tol),Math.round(p.y/tol),Math.round(p.z/tol)].join(',');
+      if(vertices[key]!==undefined)return vertices[key];var id=points.length;vertices[key]=id;points.push(p);return id;}
+    ts.forEach(function(t,i){var ids=t.map(function(v){return vid(v.p);}),es=[];
+      for(var k=0;k<3;k++){var a=ids[k],b=ids[(k+1)%3],key=Math.min(a,b)+'|'+Math.max(a,b);
+        (edges[key]||(edges[key]=[])).push({tri:i,dir:a<b?1:-1});es.push(key);}triEdges.push(es);});
+    Object.keys(edges).forEach(function(key){var e=edges[key];if(e.length===2&&e[0].dir!==e[1].dir){adj[e[0].tri].push(e[1].tri);adj[e[1].tri].push(e[0].tri);}});
+    var ids=new Array(ts.length),shells=[];
+    for(var i=0;i<ts.length;i++)if(ids[i]===undefined){var id=shells.length,q=[i];ids[i]=id;
+      for(var j=0;j<q.length;j++)adj[q[j]].forEach(function(n){if(ids[n]===undefined){ids[n]=id;q.push(n);}});
+      shells.push({faces:q,lo:[Infinity,Infinity,Infinity],hi:[-Infinity,-Infinity,-Infinity],volume:0});}
+    var closed=true;
+    shells.forEach(function(s,id){var origin=ts[s.faces[0]][0].p;
+      s.faces.forEach(function(i){triEdges[i].forEach(function(key){var local=edges[key].filter(function(e){return ids[e.tri]===id;});if(local.length!==2||local[0].dir===local[1].dir)closed=false;});
+        var t=ts[i],a=t[0].p.clone().sub(origin),b=t[1].p.clone().sub(origin),c=t[2].p.clone().sub(origin);s.volume+=a.dot(b.cross(c))/6;
+        t.forEach(function(v){for(var k=0;k<3;k++){s.lo[k]=Math.min(s.lo[k],v.p.getComponent(k));s.hi[k]=Math.max(s.hi[k],v.p.getComponent(k));}});});
+      var span=Math.max(s.hi[0]-s.lo[0],s.hi[1]-s.lo[1],s.hi[2]-s.lo[2]);if(Math.abs(s.volume)<=Math.max(1e-15,span*span*span*1e-12))closed=false;
+    });return {closed:closed,shells:shells,ids:ids};
+  }
+  var ts=input,top=topology(ts);
+  // 老 BSP 的长边/短边不共形时先补现有节点，再证明闭合；失败不采用补点结果。
+  if(!top.closed){ts=cmConformTris(input);top=topology(ts);}
+  if(!top.closed||top.shells.length<2)return null;
+  var positive=[],negative=[];top.shells.forEach(function(s){(s.volume>0?positive:negative).push(s);});
+  if(positive.length<2||positive.length>63)return null;
+  positive.forEach(function(s,i){s.group=i;});
+  function faceTree(faces){var lo=new THREE.Vector3(Infinity,Infinity,Infinity),hi=new THREE.Vector3(-Infinity,-Infinity,-Infinity);
+    faces.forEach(function(i){ts[i].forEach(function(v){lo.min(v.p);hi.max(v.p);});});var node={box:new THREE.Box3(lo,hi)};
+    if(faces.length<=12){node.faces=faces;return node;}var size=hi.clone().sub(lo),axis=size.x>=size.y&&size.x>=size.z?0:size.y>=size.z?1:2;
+    faces.sort(function(a,b){return ts[a].reduce(function(v,p){return v+p.p.getComponent(axis);},0)-ts[b].reduce(function(v,p){return v+p.p.getComponent(axis);},0);});
+    var m=faces.length>>1;node.left=faceTree(faces.slice(0,m));node.right=faceTree(faces.slice(m));return node;
+  }
+  var direction=new THREE.Vector3(1,.317,.119).normalize();
+  function contains(s,p){if(!s.tree)s.tree=faceTree(s.faces.slice());var ray=new THREE.Ray(p,direction),hits=[],hit=new THREE.Vector3();
+    function visit(n){if(!ray.intersectsBox(n.box))return;if(!n.faces){visit(n.left);visit(n.right);return;}
+      n.faces.forEach(function(i){var t=ts[i];if(ray.intersectTriangle(t[0].p,t[1].p,t[2].p,false,hit))hits.push(hit.distanceTo(p));});}
+    visit(s.tree);hits.sort(function(a,b){return a-b;});var count=0,last=-Infinity;
+    for(var i=0;i<hits.length;i++){if(hits[i]<=tol)return false;if(hits[i]-last>tol){count++;last=hits[i];}}return count%2===1;
+  }
+  for(var i=0;i<negative.length;i++){var cavity=negative[i],candidates=positive.filter(function(s){for(var k=0;k<3;k++)if(cavity.lo[k]<=s.lo[k]+tol||cavity.hi[k]>=s.hi[k]-tol)return false;return true;});
+    candidates.sort(function(a,b){return a.volume-b.volume;});var parent=null;
+    for(var j=0;j<candidates.length&&!parent;j++){var s=candidates[j],seen={},inside=true;
+      for(var k=0;k<cavity.faces.length&&inside;k++){var t=ts[cavity.faces[k]];for(var v=0;v<3&&inside;v++){var p=t[v].p,key=p.toArray().join(',');if(!seen[key]){seen[key]=true;inside=contains(s,p);}}}
+      if(inside)parent=s;
+    }
+    if(!parent)return null;cavity.group=parent.group;
+  }
+  return {tris:ts,groups:top.ids.map(function(id){return top.shells[id].group;})};
+}
+function cmUnionData(data){
+  if(!data || !data.p || !window.ConeLabCSG)return data;
+  var ts=[];for(var i=0;i<data.p.length;i+=9){var t=[];for(var j=0;j<9;j+=3)t.push({p:new THREE.Vector3().fromArray(data.p,i+j),n:null});ts.push(t);}
+  var groups=cmSanitizeGroups(data.g,ts.length);
+  if(!groups){var inferred=cmInferShellGroups(ts);if(!inferred)return data;ts=inferred.tris;groups=inferred.groups;}
+  var u=cmUnionTriangles(ts,groups);if(u.tris===ts)return data;
+  var d=cmGeomData(u.tris,u.groups);if(!d)throw new Error("实体合并后为空，未保存");
+  // 旧记录使用局部坐标；修复内部面不应改变模型放置原点。
+  for(var i=0;i<d.p.length;i++)d.p[i]+=d.c[i%3];d.c=data.c?data.c.slice():[0,0,0];return d;
+}
+function cmEnsureUnion(rec){
+  if(!rec || !window.ConeLabCSG || rec._cmUnionGeo===rec.geo)return;
+  var d=cmUnionData(rec.geo);rec.geo=d;rec.tris=d.t||d.p.length/9;rec._cmUnionGeo=d;delete rec._cmMask;
+}
 function cmBakeData(){
-  var gs=[];
-  var tris=cmBakeTriangles(gs);
-  return cmGeomData(tris, gs);
+  var gs=[],tris=cmBakeTriangles(gs),u=cmUnionTriangles(tris,gs);
+  return cmGeomData(u.tris,u.groups);
 }
 /* ---------- 法向重算 ----------
    v33.63：`cmTriList()` 烘出来的三角形 `n` 一律是 null，旧代码把它填成 (0,1,0)，
@@ -9273,104 +9677,34 @@ function cmNormalsFromPos(pos, triCount){
   return out;
 }
 /* 零面积三角形（裁剪/布尔切出来的残片，法向 0）既占体积又会把相邻边误判成 90° 棱，
-   在 bake 阶段就丢掉。判据用叉积模长（=2×面积），阈值 1e-6 只吃掉真退化，不动细长片。 */
+   在 bake 阶段就丢掉。判据用叉积模长（=2×面积），阈值 1e-12 只吃掉真退化，不动细长片。 */
 function cmTriArea2(t){
   var ux=t[1].p.x-t[0].p.x, uy=t[1].p.y-t[0].p.y, uz=t[1].p.z-t[0].p.z;
   var vx=t[2].p.x-t[0].p.x, vy=t[2].p.y-t[0].p.y, vz=t[2].p.z-t[0].p.z;
   var nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
   return Math.sqrt(nx*nx+ny*ny+nz*nz);
 }
-function cmDropDegenerate(tris){
-  var out=[];
-  for(var i=0;i<tris.length;i++) if(cmTriArea2(tris[i]) > 1e-6) out.push(tris[i]);
-  return out.length ? out : tris;      // 全是退化三角形时保持原样，别把模型清空
-}
-/* 每个三角形的几何法向（cmWeldFlat 跨曲面合并检查用）。
-   退化三角形返回 null，与 cmSolidEdges 的处理一致。 */
-function cmTriNormals(tris){
-  var out=new Array(tris.length);
-  for(var i=0;i<tris.length;i++){
-    var t=tris[i];
-    var ux=t[1].p.x-t[0].p.x, uy=t[1].p.y-t[0].p.y, uz=t[1].p.z-t[0].p.z;
-    var vx=t[2].p.x-t[0].p.x, vy=t[2].p.y-t[0].p.y, vz=t[2].p.z-t[0].p.z;
-    var nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
-    var l=Math.sqrt(nx*nx+ny*ny+nz*nz);
-    out[i]=(l>1e-9)?[nx/l,ny/l,nz/l]:null;
-  }
-  return out;
-}
-/* 顶点焊接（容差 0.12mm）：烘焙出来的网格其实是"几片各自独立的壳"拼的 ——
-   切面片由 cellCaps 生成、为躲 z-fighting 沿法向平移了 0.08mm，
-   与侧面顶点的坐标差 0.08 → 顶圈不是共享边（法向接不上、边上判不出转折）。
-   焊一遍之后同一片壳内的重复顶点合并，网格连成一体。
-
-   ★ v33.76（用户：「模型被切割的边缘线显示有问题，一旦存的时候有问题就一直有问题」）：
-   旧代码**只按距离**合并，于是把 0.08mm 之外的**切面片和侧面片也并成了一个点**
-   （实测切面顶点距平面 -0.084，被裁的侧面顶点正好在平面上，差 0.084 < 0.12），
-   并把切面片的坐标改写成"先出现的那个点"。哪一半切面顶点恰好旁边有侧面顶点、
-   哪一半没有 —— 完全取决于三角形顺序，于是**切面被拉成了非平面的波浪面**：
-   相邻两片切面三角形出现 70°~126° 的假二面角（实测 29 条），棱线判据把每一道褶皱
-   都画出来 → 切面上放射状的一排长线，而且一旦存盘就永久烙进模型里。
-   现在合并前先比**两侧三角形的法向**：二面角 > 24° 视为不同曲面（切面 vs 侧面），
-   绝不合并。同一片曲面内的焊接行为与旧版完全一致，折面/切口因此永远是平的。 */
-function cmWeldFlat(flat, tol, triN){
-  var n=flat.length/3, map={}, reps=[], repN=[], i, dx, dy, dz;
-  var cosS = Math.cos(24*Math.PI/180);
-  function triIdx(v){ return Math.floor(v/3); }
-  for(i=0;i<n;i++){
-    var x=flat[i*3], y=flat[i*3+1], z=flat[i*3+2], hit=-1;
-    var nv = triN ? triN[triIdx(i)] : null;
-    var cx=Math.floor(x/tol), cy=Math.floor(y/tol), cz=Math.floor(z/tol);
-    for(dx=-1;dx<=1 && hit<0;dx++) for(dy=-1;dy<=1 && hit<0;dy++) for(dz=-1;dz<=1 && hit<0;dz++){
-      var lst=map[(cx+dx)+","+(cy+dy)+","+(cz+dz)];
-      if(!lst) continue;
-      for(var j=0;j<lst.length;j++){
-        var r=reps[lst[j]];
-        var ex=r[0]-x, ey=r[1]-y, ez=r[2]-z;
-        if(ex*ex+ey*ey+ez*ez > tol*tol) continue;
-        /* 跨曲面不合并：切面片与侧面片在 0.08mm 内相遇，但法向差 ~90° */
-        if(nv){
-          var rn=repN[lst[j]];
-          if(rn && (nv[0]*rn[0]+nv[1]*rn[1]+nv[2]*rn[2]) <= cosS) continue;
-        }
-        hit=lst[j]; break;
-      }
-    }
-    if(hit<0){
-      hit=reps.length; reps.push([x,y,z]); repN.push(nv);
-      var k0=cx+","+cy+","+cz;
-      if(!map[k0]) map[k0]=[];
-      map[k0].push(hit);
-    } else {
-      /* 用代表点的坐标（同一片曲面内合并，位移 ≤0.12mm，不破坏平面度） */
-      flat[i*3]=reps[hit][0]; flat[i*3+1]=reps[hit][1]; flat[i*3+2]=reps[hit][2];
-    }
-  }
-  return flat;
-}
 function cmGeomData(tris, groups){
   if(!tris || !tris.length) return null;
   /* 退化三角形剔除（保留与 groups 的对齐）。全是退化的极端情形保持原样，别把模型清空。 */
   var idxs=[], i;
-  for(i=0;i<tris.length;i++) if(cmTriArea2(tris[i]) > 1e-6) idxs.push(i);
+  for(i=0;i<tris.length;i++) if(cmTriArea2(tris[i]) > 1e-12) idxs.push(i);
   if(!idxs.length){ for(i=0;i<tris.length;i++) idxs.push(i); }
   var trisK=new Array(idxs.length), grpK=groups ? new Array(idxs.length) : null;
   for(i=0;i<idxs.length;i++){
     trisK[i]=tris[idxs[i]];
     if(grpK) grpK[i]=groups[idxs[i]];
   }
-  var step=Math.max(1,Math.ceil(trisK.length/CUSTOM_MAX_TRIS)), sel=[], selG=[];
-  for(i=0;i<trisK.length;i+=step){
-    sel.push(trisK[i]);
-    if(grpK) selG.push(grpK[i]);
-  }
+  /* v33.85：隔面抽样会破坏闭合表面和孔壁。保留全部有效面，超限明确失败。 */
+  if(trisK.length > CUSTOM_MAX_TRIS) throw new Error("模型有 "+trisK.length+" 面，超过 "+CUSTOM_MAX_TRIS+" 面上限；未保存，请减少特征后重试");
+  var sel=trisK, selG=grpK;
   var flat=new Array(sel.length*9), nv=0;
   sel.forEach(function(t){
     t.forEach(function(v){ flat[nv++]=v.p.x; flat[nv++]=v.p.y; flat[nv++]=v.p.z; });
   });
-  /* v33.76：焊接要带每个三角形的法向，跨曲面（切面 vs 侧面）不许合并，
-     否则切面被拉成波浪面、棱线上冒出一排假线（详见 cmWeldFlat 注释）。 */
-  cmWeldFlat(flat, 0.12, cmTriNormals(sel));
+  /* v33.85：不移动顶点。0.12mm 焊接会压扁布尔碎片，产生退化面和放射状假线。
+     保留原始双精度坐标，不再十进制舍入；邻接判断不改实体。 */
+  function saveCoord(v){ return v; }
   var lo=[1e18,1e18,1e18], hi=[-1e18,-1e18,-1e18];
   for(i=0;i<flat.length;i+=3){
     for(var j=0;j<3;j++){
@@ -9383,10 +9717,10 @@ function cmGeomData(tris, groups){
   var nrm=cmNormalsFromPos(flat, sel.length);
   var p=[], n=[];
   for(i=0;i<flat.length;i+=3){
-    p.push(cmR3(flat[i]-c[0]),cmR3(flat[i+1]-c[1]),cmR3(flat[i+2]-c[2]));
+    p.push(saveCoord(flat[i]-c[0]),saveCoord(flat[i+1]-c[1]),saveCoord(flat[i+2]-c[2]));
     n.push(cmR3(nrm[i]),cmR3(nrm[i+1]),cmR3(nrm[i+2]));
   }
-  var out={p:p, n:n, t:sel.length, c:[cmR3(c[0]),cmR3(c[1]),cmR3(c[2])]};
+  var out={p:p, n:n, t:sel.length, c:[saveCoord(c[0]),saveCoord(c[1]),saveCoord(c[2])]};
   /* v33.79：多实体拼接 → 把"每块实体编号"一起存下来（见 cmBakeSourceList 注释）。
      只有一块实体时不写，老记录/老格式逐字节不变。 */
   if(selG){
@@ -9418,6 +9752,7 @@ function cmSanitizeGroups(g, tris){
 function cmGeomFromData(d){
   var g=new THREE.BufferGeometry();
   g.setAttribute("position",new THREE.Float32BufferAttribute(d.p,3));
+  g.userData.cmPosition64=d.p.slice();
   /* 法向一律按位置重算：v33.61/62 存的记录里法向全是 (0,1,0)，
      重算一遍老模型也一起恢复正常明暗，不必让用户重存。 */
   var triCount=Math.floor(d.p.length/9);
@@ -9429,7 +9764,12 @@ function cmGeomFromData(d){
   return g;
 }
 function cmSaveGeometry(data, scope, name, owner){
+  if(data && (data.t > CUSTOM_MAX_TRIS || !Array.isArray(data.p) || data.p.length !== data.t*9 ||
+      !data.p.every(function(v){ return typeof v === "number" && isFinite(v); }))){
+    cmToast("保存失败：实体数据无效或超过 "+CUSTOM_MAX_TRIS+" 面上限；未保存",4200); return null;
+  }
   if(!data || !data.t){ cmToast("当前没有可保存的实体（先拼装或切割出实体）",2800); return null; }
+  try{ data=cmUnionData(data); }catch(e){cmToast("保存失败："+e.message,4200);return null;}
   var rec={ id:"cm"+Date.now()+"_"+Math.floor(Math.random()*1000),
             name:(name||("自建模型"+(customModels.length+1))).slice(0,24),
             owner:owner||cmOwner, scope:scope==="temp"?"temp":"perm",
@@ -9559,86 +9899,113 @@ function cmEnsureVisible(idx){
       顶点坐标与侧面差到 0.01~0.08 → 按 0.001 精确比对永远配不上对，
       切面那一圈棱就一条都画不出来（用户截图里的"被切割线看不到"）。
       所以顶点要先按**容差焊接**（tol=0.12mm，空间哈希 + 邻格搜索）再建边。 */
-function cmSolidEdges(g, deg){
-  var pos=g.getAttribute("position"), tris=Math.floor(pos.count/3), i, k;
-  var map={}, keys=[], triN=[], triP=[];
-  var tol=0.12, cell={}, reps=[];
+function cmSolidEdges(g, deg, precise, outTopo){
+  var pos=g.getAttribute("position");
+  if(precise && precise.length===pos.count*3)pos={count:precise.length/3,getX:function(i){return precise[i*3];},getY:function(i){return precise[i*3+1];},getZ:function(i){return precise[i*3+2];}};
+  var tris=Math.floor(pos.count/3), i, k;
+  var map={}, keys=[], triN=[], triP=[], triIds=[], raw=[];
+  /* v33.85：只在邻接计算里容忍浮点误差，不再把相邻细节揉到一起。
+     BSP 会留下 T 接头：长边对面是数条短边。先沿共线顶点拆边，再判二面角，
+     否则短边全被当成开口边，孔口和大平面上就出现放射状三角剖分线。 */
+  var tol=0.0001, cell={}, reps=[];
   function vid(x,y,z){
-    var cx=Math.floor(x/tol), cy=Math.floor(y/tol), cz=Math.floor(z/tol);
+    var cx=Math.floor(x/tol),cy=Math.floor(y/tol),cz=Math.floor(z/tol);
     for(var dx=-1;dx<=1;dx++) for(var dy=-1;dy<=1;dy++) for(var dz=-1;dz<=1;dz++){
-      var lst=cell[(cx+dx)+","+(cy+dy)+","+(cz+dz)];
-      if(!lst) continue;
-      for(var j=0;j<lst.length;j++){
-        var r=reps[lst[j]];
-        var ex=r[0]-x, ey=r[1]-y, ez=r[2]-z;
-        if(ex*ex+ey*ey+ez*ez <= tol*tol) return lst[j];
+      var list=cell[(cx+dx)+","+(cy+dy)+","+(cz+dz)];
+      if(!list) continue;
+      for(var j=0;j<list.length;j++){
+        var p=reps[list[j]],ex=p[0]-x,ey=p[1]-y,ez=p[2]-z;
+        if(ex*ex+ey*ey+ez*ez<=tol*tol) return list[j];
       }
     }
-    var id=reps.length; reps.push([x,y,z]);
-    var k0=cx+","+cy+","+cz;
-    if(!cell[k0]) cell[k0]=[];
-    cell[k0].push(id);
-    return id;
+    var id=reps.length,key=cx+","+cy+","+cz;reps.push([x,y,z]);
+    if(!cell[key]) cell[key]=[];cell[key].push(id);return id;
   }
   for(i=0;i<tris;i++){
-    var ax=pos.getX(i*3), ay=pos.getY(i*3), az=pos.getZ(i*3);
-    var bx=pos.getX(i*3+1), by=pos.getY(i*3+1), bz=pos.getZ(i*3+1);
-    var cx2=pos.getX(i*3+2), cy2=pos.getY(i*3+2), cz2=pos.getZ(i*3+2);
-    var ux=bx-ax, uy=by-ay, uz=bz-az, vx=cx2-ax, vy=cy2-ay, vz=cz2-az;
-    var nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
-    var l=Math.sqrt(nx*nx+ny*ny+nz*nz);
-    if(!(l>1e-9)){ triN.push(null); triP.push(null); continue; }
-    triN.push([nx/l,ny/l,nz/l]);
-    var ps=[[ax,ay,az],[bx,by,bz],[cx2,cy2,cz2]];
-    triP.push(ps);
-    for(k=0;k<3;k++){
-      var p=ps[k], q=ps[(k+1)%3];
-      var ia=vid(p[0],p[1],p[2]), ib=vid(q[0],q[1],q[2]);
-      if(ia===ib) continue;                       // 退化到同一个点
-      var ek=(ia<ib)?(ia+"#"+ib):(ib+"#"+ia);
-      if(!map[ek]){ map[ek]={a:reps[ia], b:reps[ib], t:[i], ia:ia, ib:ib}; keys.push(ek); }
-      else map[ek].t.push(i);
-    }
+    var ps=[],ids=[];
+    for(k=0;k<3;k++) ps.push([pos.getX(i*3+k),pos.getY(i*3+k),pos.getZ(i*3+k)]);
+    var u=[ps[1][0]-ps[0][0],ps[1][1]-ps[0][1],ps[1][2]-ps[0][2]],v=[ps[2][0]-ps[0][0],ps[2][1]-ps[0][1],ps[2][2]-ps[0][2]];
+    var nx=u[1]*v[2]-u[2]*v[1],ny=u[2]*v[0]-u[0]*v[2],nz=u[0]*v[1]-u[1]*v[0],l=Math.sqrt(nx*nx+ny*ny+nz*nz);
+    var longest=Math.max(Math.hypot.apply(null,u),Math.hypot.apply(null,v),Math.hypot(ps[1][0]-ps[2][0],ps[1][1]-ps[2][1],ps[1][2]-ps[2][2]));
+    if(!(l>Math.max(1e-9,longest*2e-7))){triN.push(null);triP.push(null);triIds.push(null);continue;}
+    triN.push([nx/l,ny/l,nz/l]);triP.push(ps);
+    for(k=0;k<3;k++) ids.push(vid(ps[k][0],ps[k][1],ps[k][2]));
+    triIds.push(ids);
+    for(k=0;k<3;k++) if(ids[k]!==ids[(k+1)%3]) raw.push([ids[k],ids[(k+1)%3],i]);
   }
-  function isSeam(e, n1, n2){
-    var dx=e.b[0]-e.a[0], dy=e.b[1]-e.a[1], dz=e.b[2]-e.a[2];
-    var L=Math.sqrt(dx*dx+dy*dy+dz*dz);
-    if(L<1e-6 || L>2.5) return false;
-    var cx=n1[1]*n2[2]-n1[2]*n2[1], cy=n1[2]*n2[0]-n1[0]*n2[2], cz=n1[0]*n2[1]-n1[1]*n2[0];
-    var cl=Math.sqrt(cx*cx+cy*cy+cz*cz);
-    if(cl<1e-6) return false;
-    return Math.abs((dx*cx+dy*cy+dz*cz)/(L*cl)) > 0.97;
+  function tree(ids,depth){
+    if(!ids.length) return null;
+    var axis=depth%3;ids.sort(function(a,b){return reps[a][axis]-reps[b][axis];});var m=ids.length>>1;
+    return {id:ids[m],axis:axis,left:tree(ids.slice(0,m),depth+1),right:tree(ids.slice(m+1),depth+1)};
   }
-  /* ★ v33.76：折痕深度守卫。共边的两片三角形，各自"第三点"到对方平面的距离
-     就是这道折痕的真实深度。焊接（含 v33.76 之前的旧存盘数据）会把相距
-     0.08~0.12mm 的顶点并成一个点，把原本共面的切面片揉出 0.1~0.3mm 的浅褶皱，
-     二面角动辄 25°~126° —— 全是假棱（用户截图：切面上一排放射状长线）。
-     真棱（切面⊥侧面、切口轮廓）的折痕深度是毫米级起步（实测本场景最小 57mm），
-     0.3mm 以下的一律当焊接噪声不画。 */
-  function creaseDepth(ia, ib, i1, i2){
-    var P1=triP[i1], P2=triP[i2], n1=triN[i1], n2=triN[i2];
-    var A=reps[ia], B=reps[ib];
-    /* 第三点 = 本三角形里不属于这条棱的顶点。判定用焊接容差（顶点坐标
-       可能已经被并到代表点上，与 triP 里的原始坐标差 ≤tol） */
-    function third(P, A, B){
-      for(var t=0;t<3;t++){
-        var p=P[t];
-        var dxa=p[0]-A[0], dya=p[1]-A[1], dza=p[2]-A[2];
-        if(dxa*dxa+dya*dya+dza*dza < tol*tol) continue;
-        var dxb=p[0]-B[0], dyb=p[1]-B[1], dzb=p[2]-B[2];
-        if(dxb*dxb+dyb*dyb+dzb*dzb < tol*tol) continue;
-        return p;
+  var idsAll=[];for(i=0;i<reps.length;i++) idsAll.push(i);
+  var kd=tree(idsAll,0),splitCache={};
+  function splitEdge(ia,ib){
+    var key=ia<ib?ia+"#"+ib:ib+"#"+ia;if(splitCache[key]) return splitCache[key];
+    var A=reps[ia],B=reps[ib],D=[B[0]-A[0],B[1]-A[1],B[2]-A[2]],ll=D[0]*D[0]+D[1]*D[1]+D[2]*D[2];
+    var lo=[],hi=[],cuts=[[0,ia],[1,ib]];
+    for(var a=0;a<3;a++){lo[a]=Math.min(A[a],B[a])-tol;hi[a]=Math.max(A[a],B[a])+tol;}
+    function visit(n){
+      if(!n) return;var p=reps[n.id],axis=n.axis;
+      if(n.id!==ia&&n.id!==ib&&p[0]>=lo[0]&&p[0]<=hi[0]&&p[1]>=lo[1]&&p[1]<=hi[1]&&p[2]>=lo[2]&&p[2]<=hi[2]){
+        var t=((p[0]-A[0])*D[0]+(p[1]-A[1])*D[1]+(p[2]-A[2])*D[2])/ll;
+        if(t>0&&t<1){var x=p[0]-A[0]-t*D[0],y=p[1]-A[1]-t*D[1],z=p[2]-A[2]-t*D[2];if(x*x+y*y+z*z<=tol*tol) cuts.push([t,n.id]);}
       }
-      return null;
+      if(lo[axis]<=p[axis]) visit(n.left);if(hi[axis]>=p[axis]) visit(n.right);
     }
-    var C1=third(P1,A,B), C2=third(P2,A,B);
-    if(!C1 || !C2) return 0;
-    var d12=Math.abs(n2[0]*(C1[0]-A[0])+n2[1]*(C1[1]-A[1])+n2[2]*(C1[2]-A[2]));
-    var d21=Math.abs(n1[0]*(C2[0]-A[0])+n1[1]*(C2[1]-A[1])+n1[2]*(C2[2]-A[2]));
-    return Math.max(d12, d21);
+    visit(kd);cuts.sort(function(a,b){return a[0]-b[0];});var segments=[];
+    for(var q=1;q<cuts.length;q++) if(cuts[q-1][1]!==cuts[q][1]) segments.push([cuts[q-1][1],cuts[q][1]]);
+    splitCache[key]=segments;return segments;
   }
-  var CREASE_MIN = 0.3;
+  raw.forEach(function(e){splitEdge(e[0],e[1]).forEach(function(pair){
+    var ia=pair[0],ib=pair[1],key=ia<ib?ia+"#"+ib:ib+"#"+ia;
+    if(!map[key]){map[key]={a:reps[ia],b:reps[ib],ia:ia,ib:ib,t:[e[2]]};keys.push(key);}
+    else if(map[key].t.indexOf(e[2])<0) map[key].t.push(e[2]);
+  });});
+  /* v33.85: BSP may also overlap coplanar triangles. An unmatched edge is
+     an internal seam when coplanar material covers BOTH sides. Query a BVH
+     with three edge samples; never move vertices or suppress a real opening. */
+  var faceIds=[];for(i=0;i<tris;i++) if(triN[i]) faceIds.push(i);
+  function faceTree(ids){
+    var lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+    ids.forEach(function(id){triP[id].forEach(function(p){for(var a=0;a<3;a++){lo[a]=Math.min(lo[a],p[a]);hi[a]=Math.max(hi[a],p[a]);}});});
+    if(ids.length<=12) return {lo:lo,hi:hi,ids:ids};
+    var ax=0;for(var a=1;a<3;a++)if(hi[a]-lo[a]>hi[ax]-lo[ax])ax=a;
+    ids.sort(function(a,b){return (triP[a][0][ax]+triP[a][1][ax]+triP[a][2][ax])-(triP[b][0][ax]+triP[b][1][ax]+triP[b][2][ax]);});
+    var m=ids.length>>1;return {lo:lo,hi:hi,left:faceTree(ids.slice(0,m)),right:faceTree(ids.slice(m))};
+  }
+  var faceBVH=faceIds.length?faceTree(faceIds):null;
+  function coveredAt(p,normal,skip){
+    function visit(node){
+      if(!node)return false;for(var a=0;a<3;a++)if(p[a]<node.lo[a]-tol||p[a]>node.hi[a]+tol)return false;
+      if(!node.ids)return visit(node.left)||visit(node.right);
+      for(var j=0;j<node.ids.length;j++){
+        var id=node.ids[j],n=triN[id],t=triP[id];if(id===skip||Math.abs(n[0]*normal[0]+n[1]*normal[1]+n[2]*normal[2])<0.999999)continue;
+        if(Math.abs(n[0]*(p[0]-t[0][0])+n[1]*(p[1]-t[0][1])+n[2]*(p[2]-t[0][2]))>tol)continue;
+        var inside=true;for(var k=0;k<3;k++){var A=t[k],B=t[(k+1)%3],ux=B[0]-A[0],uy=B[1]-A[1],uz=B[2]-A[2],vx=p[0]-A[0],vy=p[1]-A[1],vz=p[2]-A[2];if((uy*vz-uz*vy)*n[0]+(uz*vx-ux*vz)*n[1]+(ux*vy-uy*vx)*n[2]<-1e-8){inside=false;break;}}
+        if(inside)return true;
+      }return false;
+    }return visit(faceBVH);
+  }
+  function internalCoplanarEdge(e,id){
+    var A=e.a,B=e.b,n=triN[id],t=triP[id],dx=B[0]-A[0],dy=B[1]-A[1],dz=B[2]-A[2],len=Math.sqrt(dx*dx+dy*dy+dz*dz);if(len<tol)return false;
+    var side=[(n[1]*dz-n[2]*dy)/len,(n[2]*dx-n[0]*dz)/len,(n[0]*dy-n[1]*dx)/len],center=[0,0,0];for(var k=0;k<3;k++)for(var a=0;a<3;a++)center[a]+=t[k][a]/3;
+    var sign=0;for(var a=0;a<3;a++)sign+=side[a]*(center[a]-(A[a]+B[a])/2);if(sign>0)for(var a=0;a<3;a++)side[a]=-side[a];
+    var offset=tol*4;for(var q=1;q<=3;q++){var u=q/4,p=[];for(var a=0;a<3;a++)p[a]=A[a]+u*(B[a]-A[a])+offset*side[a];if(!coveredAt(p,n,id))return false;}return true;
+  }
+  /* v33.86：只过滤邻接容差级的浮点噪声，保留真实的小尺寸棱边。 */
+  function creaseDepth(ia, ib, i1, i2){
+    var P1=triP[i1],P2=triP[i2],n1=triN[i1],n2=triN[i2],d=0;
+    for(var k=0;k<3;k++){
+      var a=P1[k],b=P2[k];
+      d=Math.max(d,Math.abs(n2[0]*(a[0]-P2[0][0])+n2[1]*(a[1]-P2[0][1])+n2[2]*(a[2]-P2[0][2])),
+        Math.abs(n1[0]*(b[0]-P1[0][0])+n1[1]*(b[1]-P1[0][1])+n1[2]*(b[2]-P1[0][2])));
+    }
+    return d;
+  }
+  var CREASE_MIN = tol*4; // 仅容忍浮点邻接误差，保留小尺寸真实棱
   var out=[], cosLim=Math.cos(deg*Math.PI/180);
+  var strong=[], shallow=[];
   keys.forEach(function(ek){
     var e=map[ek], ts=e.t, draw=false;
     /* 只有 1 个三角形用到 = 开口边界。自建模型里这类边**正好是切口轮廓**：
@@ -9646,7 +10013,7 @@ function cmSolidEdges(g, deg){
        顶点永远配不上侧面 → 切面那一圈只能以"两片各自的开口边"出现。
        侧面那圈 + 切面那圈几乎重合（差 0.08mm ≈ 半像素），看起来就是一条切棱。 */
     if(ts.length === 1){
-      if(triN[ts[0]]) out.push(new THREE.Vector3(e.a[0],e.a[1],e.a[2]),
+      if(triN[ts[0]] && !internalCoplanarEdge(e,ts[0])) out.push(new THREE.Vector3(e.a[0],e.a[1],e.a[2]),
                               new THREE.Vector3(e.b[0],e.b[1],e.b[2]));
       return;
     }
@@ -9670,9 +10037,72 @@ function cmSolidEdges(g, deg){
         }
       }
     }
-    if(!draw) return;
-    out.push(new THREE.Vector3(e.a[0],e.a[1],e.a[2]), new THREE.Vector3(e.b[0],e.b[1],e.b[2]));
+    if(ts.length===2){
+      var n0=triN[ts[0]], n1=triN[ts[1]];
+      if(draw) strong.push(e);
+      else if(dot(n0,n1)<1-1e-7 && dot(n0,n1)>cosLim) shallow.push(e);
+    }
+    if(draw) append(e);
   });
+  function append(e){
+    out.push(new THREE.Vector3(e.a[0],e.a[1],e.a[2]), new THREE.Vector3(e.b[0],e.b[1],e.b[2]));
+  }
+  function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
+  /* 实验室预览与三视图使用相同的浅折棱识别。
+     两条已识别的棱在同一第三面上转角时，检查与它们相接的浅折棱。
+     圆柱等光顺分面在端面的相邻轮廓通常平滑延续，不以每片的交界作为棱。
+     找到三面交点后，只沿相同两面、同一直线延续到另一端。 */
+  var corners=[], runs=[];
+  function index(edges,table){edges.forEach(function(e){
+    [e.ia,e.ib].forEach(function(v){(table[v]||(table[v]=[])).push(e);});
+  });}
+  function direction(e,v){
+    var d=e.b.map(function(x,i){return x-e.a[i];}), l=Math.hypot.apply(null,d)*(e.ia===v?1:-1);
+    return d.map(function(x){return x/l;});
+  }
+  function sameNormal(a,b){return dot(a,b)>1-1e-7;}
+  function otherNormal(e,n){
+    var a=triN[e.t[0]], b=triN[e.t[1]];
+    return sameNormal(a,n)?b:sameNormal(b,n)?a:null;
+  }
+  function atCorner(e,v,n0,n1){
+    var incident=corners[v]||[];
+    return incident.some(function(a){
+      var third=otherNormal(a,n0);
+      if(!third||sameNormal(third,n1))return false;
+      var d=direction(a,v);
+      return incident.some(function(b){
+        var other=otherNormal(b,n1);
+        return b!==a&&other&&sameNormal(third,other)&&dot(d,direction(b,v))>-cosLim;
+      });
+    });
+  }
+  index(strong,corners);index(shallow,runs);
+  shallow.forEach(function(e){
+    if(e.shallowCrease)return;
+    var n0=triN[e.t[0]], n1=triN[e.t[1]];
+    if(!atCorner(e,e.ia,n0,n1)&&!atCorner(e,e.ib,n0,n1))return;
+    var queue=[e],axis=direction(e,e.ia);e.shallowCrease=true;
+    for(var j=0;j<queue.length;j++){
+      var edge=queue[j];append(edge);
+      [edge.ia,edge.ib].forEach(function(v){
+        runs[v].forEach(function(next){
+          if(next.shallowCrease||Math.abs(dot(axis,direction(next,v)))<1-1e-7)return;
+          var n=otherNormal(next,n0);
+          if(n&&sameNormal(n,n1)){next.shallowCrease=true;queue.push(next);}
+        });
+      });
+    }
+  });
+  if(outTopo){
+    var adj=[];
+    keys.forEach(function(ek){
+      var e=map[ek], ns=[];
+      for(var ti=0;ti<e.t.length;ti++) if(triN[e.t[ti]]) ns.push(triN[e.t[ti]]);
+      if(ns.length) adj.push({a:e.a,b:e.b,n:ns});
+    });
+    outTopo.reps=reps;outTopo.triIds=triIds;outTopo.adj=adj;
+  }
   return out;
 }
 /* ==================================================================
@@ -10013,7 +10443,7 @@ function cmBodyIndex(pe){
   if(pe._idx && pe._idx.geo === g) return pe._idx;
   var pos = g.attributes && g.attributes.position;
   if(!pos) return null;
-  var n = Math.floor(pos.count/3), arr = pos.array;
+  var n = Math.floor(pos.count/3), arr = (g.userData && g.userData.cmPosition64) || pos.array;
   if(!n) return null;
   var tris = new Float64Array(n*9);
   var lox=1e18, loy=1e18, loz=1e18, hix=-1e18, hiy=-1e18, hiz=-1e18, i;
@@ -10216,6 +10646,10 @@ function cmBodyGeoWorld(pe){
     g.setAttribute("normal", new THREE.Float32BufferAttribute(new Float32Array(src.attributes.normal.array), 3));
   }
   g.translate(pe.x, pe.y, pe.z);
+  var a=(src.userData && src.userData.cmPosition64) || pos.array, exact=Array.prototype.slice.call(a);
+  for(var i=0;i<exact.length;i+=3){exact[i]+=pe.x;exact[i+1]+=pe.y;exact[i+2]+=pe.z;}
+  g.userData.cmPosition64=exact;
+  if(src.userData && src.userData.cmGroups)g.userData.cmGroups=src.userData.cmGroups.slice();
   g.computeBoundingBox(); g.computeBoundingSphere();
   return g;
 }
@@ -10268,6 +10702,7 @@ function cmPlace(id, pos){
   var rec=null;
   customModels.forEach(function(r){ if(r.id===id) rec=r; });
   if(!rec) return -1;
+  try{cmEnsureUnion(rec);}catch(e){cmToast("模型处理失败："+e.message,4200);return -1;}
   var geo=cmGeomFromData(rec.geo);
   var half=cmHalfSize(geo);
   /* 表面往后推一点（polygonOffset +1），棱线永远赢，不会时有时无 */
@@ -10276,7 +10711,7 @@ function cmPlace(id, pos){
   var mesh=new THREE.Mesh(geo,mat);
   /* v33.63：棱线挂在网格下面（局部坐标与几何同源，跟着移动/旋转自动跟随） */
   var epts=[];
-  try{ epts=cmSolidEdges(geo, 24); }catch(e){ epts=[]; }
+  try{ epts=cmSolidEdges(geo, 24, rec.geo.p); }catch(e){ epts=[]; }
   if(epts.length){
     var eg=new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(epts),
       new THREE.LineBasicMaterial({color:0x50280c}));
@@ -10530,7 +10965,7 @@ function cmParseImport(input){
     if(!r || typeof r!=="object" || Array.isArray(r) || !r.geo || typeof r.geo!=="object") throw new Error(prefix+"缺少几何数据");
     if(typeof r.name!=="string" || !r.name.trim() || r.name.length>24 || /[\u0000-\u001f\u007f]/.test(r.name)) throw new Error(prefix+"名字须为 1 至 24 个有效字符");
     var p=r.geo.p;
-    if(!Array.isArray(p) || p.length<9 || p.length%9!==0 || p.length>CUSTOM_MAX_TRIS*9) throw new Error(prefix+"三角面数组长度无效或超过 12000 面");
+    if(!Array.isArray(p) || p.length<9 || p.length%9!==0 || p.length>CUSTOM_MAX_TRIS*9) throw new Error(prefix+"三角面数组长度无效或超过 "+CUSTOM_MAX_TRIS+" 面");
     var tris=p.length/9;
     if(!Number.isInteger(r.tris) || r.tris!==tris) throw new Error(prefix+"面数与顶点数组不一致");
     if(r.geo.t!==undefined && r.geo.t!==tris) throw new Error(prefix+"几何面数不一致");
@@ -10603,6 +11038,146 @@ function cmReadImportFiles(fileList){
     var input=document.getElementById("cmImportFile"); if(input) input.value="";
   });
 }
+
+/* v33.86: orthographic mesh drawing. First-angle layout, SVG in physical mm.
+   Candidate creases use the existing seam-aware extractor; silhouettes are view-dependent.
+   Occlusion is interval clipping against projected triangles, not pixel sampling. */
+/* 投影中的近重合片段按空间边提取的容差处理；只裁掉覆盖区间，不移动模型顶点。
+   长片段作基准；可见线优先；仅在端点相接的真实折角不会被裁掉。 */
+function cmDrawingMergeNear(lines,tol){
+  if(lines.length<2)return lines;
+  var lo=[Infinity,Infinity],hi=[-Infinity,-Infinity],N=48,grid={},accepted=[],stamp=0,eps=1e-9,minLen=Math.max(eps,tol*0.25);
+  lines.forEach(function(s){[s.a,s.b].forEach(function(p){for(var k=0;k<2;k++){lo[k]=Math.min(lo[k],p[k]);hi[k]=Math.max(hi[k],p[k]);}});});
+  function cell(x,k){return Math.max(0,Math.min(N-1,Math.floor((x-lo[k])/(hi[k]-lo[k]||1)*N)));}
+  function subtract(parts,a,b){var out=[];parts.forEach(function(p){if(b<=p[0]+eps||a>=p[1]-eps){out.push(p);return;}if(a-p[0]>minLen)out.push([p[0],a]);if(p[1]-b>minLen)out.push([b,p[1]]);});return out;}
+  lines.slice().sort(function(a,b){return Math.hypot(b.b[0]-b.a[0],b.b[1]-b.a[1])-Math.hypot(a.b[0]-a.a[0],a.b[1]-a.a[1]);}).forEach(function(s){
+    var dx=s.b[0]-s.a[0],dy=s.b[1]-s.a[1],len=Math.hypot(dx,dy);if(len<=minLen)return;
+    var e={a:s.a,d:[dx/len,dy/len],len:len,parts:[[0,len]],visible:s.visible},x0=cell(Math.min(s.a[0],s.b[0])-tol,0),x1=cell(Math.max(s.a[0],s.b[0])+tol,0),y0=cell(Math.min(s.a[1],s.b[1])-tol,1),y1=cell(Math.max(s.a[1],s.b[1])+tol,1);stamp++;
+    for(var x=x0;x<=x1;x++)for(var y=y0;y<=y1;y++){
+      var ids=grid[x+N*y]||[];
+      for(var i=0;i<ids.length&&e.parts.length;i++){
+        var p=accepted[ids[i]];if(p.stamp===stamp||!p.parts.length)continue;p.stamp=stamp;
+        var ax=s.a[0]-p.a[0],ay=s.a[1]-p.a[1],bx=s.b[0]-p.a[0],by=s.b[1]-p.a[1];
+        if(Math.max(Math.abs(ax*p.d[1]-ay*p.d[0]),Math.abs(bx*p.d[1]-by*p.d[0]))>tol)continue;
+        var dot=e.d[0]*p.d[0]+e.d[1]*p.d[1];if(Math.abs(dot)<0.85)continue;
+        var u=ax*p.d[0]+ay*p.d[1];
+        if(e.visible&&!p.visible){e.parts.forEach(function(part){var a=u+part[0]*dot,b=u+part[1]*dot;p.parts=subtract(p.parts,Math.min(a,b),Math.max(a,b));});}
+        else p.parts.forEach(function(part){var a=(part[0]-u)/dot,b=(part[1]-u)/dot;e.parts=subtract(e.parts,Math.min(a,b),Math.max(a,b));});
+      }
+    }
+    if(!e.parts.length)return;var id=accepted.length;accepted.push(e);
+    for(var x=x0;x<=x1;x++)for(var y=y0;y<=y1;y++){var k=x+N*y;if(!grid[k])grid[k]=[];grid[k].push(id);}
+  });
+  var out=[];accepted.forEach(function(e){e.parts.forEach(function(p){if(p[1]-p[0]>minLen)out.push({a:[e.a[0]+e.d[0]*p[0],e.a[1]+e.d[1]*p[0]],b:[e.a[0]+e.d[0]*p[1],e.a[1]+e.d[1]*p[1]],visible:e.visible});});});return out;
+}
+function cmDrawingBuild(data,name,opt){
+  opt=opt||{};var p=data&&data.p;if(!p||p.length<9||p.length%9||p.length/9>CUSTOM_MAX_TRIS)throw Error("模型面数据无效");
+  var lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+  for(var i=0;i<p.length;i++){if(!isFinite(p[i]))throw Error("模型坐标无效");var k=i%3;lo[k]=Math.min(lo[k],p[i]);hi[k]=Math.max(hi[k],p[i]);}
+  var size=hi.map(function(x,i){return x-lo[i];}),extent=Math.max.apply(null,size);if(!(extent>1e-7))throw Error("模型尺寸为零");
+  var geo=cmGeomFromData(data),base,topo={};
+  try{base=cmSolidEdges(geo,24,p,topo).map(function(v){return [v.x,v.y,v.z];});}finally{geo.dispose();}
+  var eps=Math.max(1e-6,extent*1e-7),depthTol=Math.max(eps,1e-4),q=1e5,adj=topo.adj||[],tri=[];
+  function key(a){return a.map(function(x){return Math.round(x*q);}).join(",");}
+  // v33.93：遮挡面直接使用原双精度网格，不使用棱边邻接合并后的代表坐标。
+  // 以面法向距离比较 1e-4 mm 邻接公差，避免掠视面把代表点偏差放大成假遮挡。
+  for(var ti=0;ti<p.length;ti+=9){var a=p.slice(ti,ti+3),b=p.slice(ti+3,ti+6),c=p.slice(ti+6,ti+9),u=[b[0]-a[0],b[1]-a[1],b[2]-a[2]],v=[c[0]-a[0],c[1]-a[1],c[2]-a[2]],nl=Math.hypot(u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]),longest=Math.max(Math.hypot.apply(null,u),Math.hypot.apply(null,v),Math.hypot(b[0]-c[0],b[1]-c[1],b[2]-c[2]));if(nl>Math.max(1e-10,longest*2e-7))tri.push([a,b,c]);}
+  function view(kind){
+    var proj=kind==="front"?function(a){return [a[0],a[1],a[2]];}:kind==="top"?function(a){return [a[0],-a[2],a[1]];}:function(a){return [a[2],a[1],-a[0]];};
+    var facing=kind==="front"?function(n){return n[2];}:kind==="top"?function(n){return n[1];}:function(n){return -n[0];};
+    var edges=base.slice();adj.forEach(function(e){var mi=1,ma=-1;e.n.forEach(function(n){var d=facing(n);mi=Math.min(mi,d);ma=Math.max(ma,d);});if(e.n.length>1&&((mi<-1e-7&&ma>=-1e-7)||(mi<=1e-7&&ma>1e-7)))edges.push(e.a,e.b);});
+    var ts=[],umin=Infinity,vmin=Infinity,umax=-Infinity,vmax=-Infinity;
+    tri.forEach(function(t){var a=proj(t[0]),b=proj(t[1]),c=proj(t[2]),det=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);if(Math.abs(det)<1e-12)return;var t2={depthScale:Math.hypot((b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1]),(b[2]-a[2])*(c[0]-a[0])-(b[0]-a[0])*(c[2]-a[2]),det)/Math.abs(det),a:a,b:b,c:c,det:det,x0:Math.min(a[0],b[0],c[0]),x1:Math.max(a[0],b[0],c[0]),y0:Math.min(a[1],b[1],c[1]),y1:Math.max(a[1],b[1],c[1])};ts.push(t2);umin=Math.min(umin,t2.x0);umax=Math.max(umax,t2.x1);vmin=Math.min(vmin,t2.y0);vmax=Math.max(vmax,t2.y1);});
+    if(!ts.length)return {kind:kind,lines:[],bounds:[0,0,0,0]};
+    var N=48,grid={},du=(umax-umin||1)/N,dv=(vmax-vmin||1)/N;
+    function ix(x){return Math.max(0,Math.min(N-1,Math.floor((x-umin)/du)));}function iy(y){return Math.max(0,Math.min(N-1,Math.floor((y-vmin)/dv)));}
+    ts.forEach(function(t,id){for(var x=ix(t.x0);x<=ix(t.x1);x++)for(var y=iy(t.y0);y<=iy(t.y1);y++){var k=x+N*y;if(!grid[k])grid[k]=[];grid[k].push(id);}});
+    function bary(t,a){var x=a[0]-t.a[0],y=a[1]-t.a[1],v=((t.b[0]-t.a[0])*y-(t.b[1]-t.a[1])*x)/t.det,u=(x*(t.c[1]-t.a[1])-y*(t.c[0]-t.a[0]))/t.det;return [1-u-v,u,v];}
+    var result=[],seen={},stamp=0,marks=new Int32Array(ts.length);
+    for(var ei=0;ei<edges.length;ei+=2){var a=proj(edges[ei]),b=proj(edges[ei+1]),dx=b[0]-a[0],dy=b[1]-a[1],len=Math.hypot(dx,dy);if(len<eps)continue;var ak=key(a),bk=key(b),ek=ak<bk?ak+"|"+bk:bk+"|"+ak;if(seen[ek])continue;seen[ek]=true;
+      var intervals=[];stamp++;
+      for(var gx=ix(Math.min(a[0],b[0]));gx<=ix(Math.max(a[0],b[0]));gx++)for(var gy=iy(Math.min(a[1],b[1]));gy<=iy(Math.max(a[1],b[1]));gy++){
+        var ids=grid[gx+N*gy]||[];
+        for(var z=0;z<ids.length;z++){var id=ids[z];if(marks[id]===stamp)continue;marks[id]=stamp;var t=ts[id];if(t.x1<Math.min(a[0],b[0])-eps||t.x0>Math.max(a[0],b[0])+eps||t.y1<Math.min(a[1],b[1])-eps||t.y0>Math.max(a[1],b[1])+eps)continue;
+          var ba=bary(t,a),bb=bary(t,b),low=0,high=1;
+          function clip(v0,v1){var d=v1-v0;if(Math.abs(d)<1e-14){if(v0<0)high=-1;return;}var r=-v0/d;if(d>0)low=Math.max(low,r);else high=Math.min(high,r);}
+          for(var bi=0;bi<3;bi++)clip(ba[bi]+1e-10,bb[bi]+1e-10);
+          if(high<=low)continue;
+          var za=ba[0]*t.a[2]+ba[1]*t.b[2]+ba[2]*t.c[2]-a[2]-depthTol*t.depthScale,zb=bb[0]*t.a[2]+bb[1]*t.b[2]+bb[2]*t.c[2]-b[2]-depthTol*t.depthScale;clip(za,zb);
+          if(high-low>1e-9)intervals.push([Math.max(0,low),Math.min(1,high)]);
+        }
+      }
+      intervals.sort(function(a,b){return a[0]-b[0];});var united=[];intervals.forEach(function(i){var last=united[united.length-1];if(last&&i[0]<=last[1]+1e-8)last[1]=Math.max(last[1],i[1]);else united.push(i.slice());});
+      function emit(s,e,visible){if((e-s)*len<eps)return;result.push({a:[a[0]+s*dx,a[1]+s*dy],b:[a[0]+e*dx,a[1]+e*dy],visible:visible});}
+      var at=0;united.forEach(function(i){if(i[0]>at)emit(at,i[0],true);emit(i[0],i[1],false);at=Math.max(at,i[1]);});if(at<1)emit(at,1,true);
+    }
+    /* Merge collinear overlaps. A coincident visible edge always takes precedence. */
+    var buckets={},lineTol=Math.max(1e-5,extent*1e-7);
+    result.forEach(function(s){var dx=s.b[0]-s.a[0],dy=s.b[1]-s.a[1],l=Math.hypot(dx,dy);dx/=l;dy/=l;if(dx<-1e-8||(Math.abs(dx)<1e-8&&dy<0)){dx=-dx;dy=-dy;}var off=-dy*s.a[0]+dx*s.a[1],k=Math.round(dx*1e6)+","+Math.round(dy*1e6)+","+Math.round(off/lineTol);if(!buckets[k])buckets[k]={d:[dx,dy],o:off,parts:[]};var b=buckets[k],u=b.d[0]*s.a[0]+b.d[1]*s.a[1],v=b.d[0]*s.b[0]+b.d[1]*s.b[1];b.parts.push([Math.min(u,v),Math.max(u,v),s.visible]);});
+    var merged=[];Object.keys(buckets).forEach(function(k){var bucketStart=merged.length,b=buckets[k],cuts=[];b.parts.forEach(function(i){cuts.push(i[0],i[1]);});cuts.sort(function(a,b){return a-b;});var unique=cuts.filter(function(x,i){return !i||x-cuts[i-1]>lineTol;});for(var j=0;j+1<unique.length;j++){var low=unique[j],high=unique[j+1],mid=(low+high)/2,covered=false,vis=false;b.parts.forEach(function(i){if(mid>=i[0]-1e-9&&mid<=i[1]+1e-9){covered=true;vis=vis||i[2];}});if(!covered)continue;var a=[b.d[0]*low-b.d[1]*b.o,b.d[1]*low+b.d[0]*b.o],c=[b.d[0]*high-b.d[1]*b.o,b.d[1]*high+b.d[0]*b.o];if(Math.hypot(c[0]-a[0],c[1]-a[1])<=lineTol)continue;var last=merged.length>bucketStart?merged[merged.length-1]:null;if(last&&last.visible===vis&&Math.hypot(last.b[0]-a[0],last.b[1]-a[1])<lineTol)last.b=c;else merged.push({a:a,b:c,visible:vis});}});
+    merged=cmDrawingMergeNear(merged,Math.max(0.0001,lineTol)).filter(function(s){return Math.hypot(s.b[0]-s.a[0],s.b[1]-s.a[1])>lineTol;});
+    return {kind:kind,lines:merged,bounds:[umin,vmin,umax,vmax]};
+  }
+  var views=[view("front"),view("top"),view("left")],paper=opt.paper==="A3"?"A3":"A4",W=paper==="A3"?420:297,H=paper==="A3"?297:210,gap=16;
+  var fit=Math.min((W-50-gap)/(size[0]+size[2]||1),(H-75-gap)/(size[1]+size[2]||1)),scales=[10,5,2,1,0.5,0.2,0.1,0.05,0.02,0.01],scale=opt.scale?Number(opt.scale):(scales.filter(function(s){return s<=fit+1e-8;})[0]||(fit>0?1/Math.ceil(1/fit):0));
+  if(!isFinite(scale)||scale<=0||scale>fit+1e-8)throw Error("所选比例超出图幅，请改用自动比例或更大图幅");
+  var bw=size[0]*scale,bh=size[1]*scale,bd=size[2]*scale,x0=25+(W-45-bw-gap-bd)/2,y0=23;
+  var places={front:[x0,y0],top:[x0,y0+bh+gap],left:[x0+bw+gap,y0]},labels={front:"主视图",top:"俯视图",left:"左视图"};
+  function f(n){return (+n.toFixed(5)).toString();}function text(x,y,s,sz){return '<text x="'+f(x)+'" y="'+f(y)+'" font-size="'+(sz||3.5)+'">'+escapeHtmlSafe(s)+'</text>';}
+  var ratio=scale>=1?f(scale)+":1":"1:"+f(1/scale),svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+W+'mm" height="'+H+'mm" viewBox="0 0 '+W+' '+H+'"><title>'+escapeHtmlSafe(name||"自建模型")+' — 第一角三视图</title><desc>依据 GB/T 14692-2008、GB/T 4458.1-2002、GB/T 4457.4-2002 的投影与线型规则；三角网格近似，简式标题栏。打印请使用实际大小。</desc><rect width="100%" height="100%" fill="white"/><g fill="none" stroke="#111" stroke-width="0.5"><rect x="25" y="5" width="'+(W-30)+'" height="'+(H-10)+'"/></g><g font-family="sans-serif,Microsoft YaHei" fill="#111">';
+  var vTol=Math.max(0.0001,Math.max(1e-5,extent*1e-7));
+  views.forEach(function(v){var pos=places[v.kind],b=v.bounds;function at(a){return [pos[0]+(a[0]-b[0])*scale,pos[1]+(b[3]-a[1])*scale];}svg+='<g data-view="'+v.kind+'" data-scale="'+scale+'">';[false,true].forEach(function(vis){if(!vis&&opt.hidden===false)return;/* Keep connected segments in one subpath so dash phase survives tessellation. */
+      var segments=[],nodes={},used=[],path="",vCell={},vPts=[];
+      function vertex(a){var cx=Math.floor(a[0]/vTol),cy=Math.floor(a[1]/vTol),dx,dy,j,lst,q;for(dx=-1;dx<=1;dx++)for(dy=-1;dy<=1;dy++){lst=vCell[(cx+dx)+","+(cy+dy)];if(!lst)continue;for(j=0;j<lst.length;j++){q=vPts[lst[j]];if((q[0]-a[0])*(q[0]-a[0])+(q[1]-a[1])*(q[1]-a[1])<=vTol*vTol)return "v"+lst[j];}}var idx=vPts.length,id="v"+idx,k=cx+","+cy;vPts.push(a);if(!vCell[k])vCell[k]=[];vCell[k].push(idx);nodes[id]=[];return id;}
+      v.lines.forEach(function(s){if(s.visible!==vis)return;var a=vertex(s.a),b=vertex(s.b);if(a===b)return;var i=segments.length;segments.push({a:a,b:b,p:s.a,q:s.b});nodes[a].push(i);nodes[b].push(i);});
+      function point(a){var b=at(a);return f(b[0])+","+f(b[1]);}
+      function chain(start,index){var node=start,first=true;while(index!==undefined&&!used[index]){used[index]=true;var s=segments[index],forward=s.a===node,a=forward?s.p:s.q,b=forward?s.q:s.p;path+=(first?"M"+point(a):"")+"L"+point(b);first=false;node=forward?s.b:s.a;if(nodes[node].length!==2)break;index=nodes[node].filter(function(i){return !used[i];})[0];}}
+      Object.keys(nodes).forEach(function(k){if(nodes[k].length!==2)nodes[k].forEach(function(i){if(!used[i])chain(k,i);});});
+      segments.forEach(function(s,i){if(!used[i])chain(s.a,i);});if(path)svg+='<path data-line="'+(vis?'visible':'hidden')+'" d="'+path+'" fill="none" stroke="#111" stroke-width="'+(vis?'0.5':'0.25')+'"'+(vis?'':' stroke-dasharray="3 1.5"')+'/>';});
+    if(opt.center===true){var cx=pos[0]+(b[2]-b[0])*scale/2,cy=pos[1]+(b[3]-b[1])*scale/2;svg+='<path data-line="reference" d="M'+f(pos[0]-3)+','+f(cy)+'H'+f(pos[0]+(b[2]-b[0])*scale+3)+'M'+f(cx)+','+f(pos[1]-3)+'V'+f(pos[1]+(b[3]-b[1])*scale+3)+'" fill="none" stroke="#555" stroke-width="0.18" stroke-dasharray="6 1 1 1"/>';}
+    svg+=text(pos[0],pos[1]-5,labels[v.kind])+"</g>";
+  });
+  var now=new Date(),today=now.getFullYear()+"-"+String(now.getMonth()+1).padStart(2,"0")+"-"+String(now.getDate()).padStart(2,"0");
+  var ty=H-25;svg+='<g fill="none" stroke="#111" stroke-width="0.25"><rect x="'+(W-155)+'" y="'+ty+'" width="150" height="20"/><path d="M'+(W-155)+','+(ty+10)+'H'+(W-10)+'M'+(W-60)+','+ty+'V'+(H-5)+'"/></g>';
+  svg+=text(W-152,ty+6,String(name||"自建模型").slice(0,24),3.5)+text(W-57,ty+6,"比例 "+ratio,3)+text(W-152,ty+16,"第一角投影 · 单位 mm · "+paper,3)+text(W-57,ty+16,today,2.8);
+  svg+=text(25,H-34,"网格投影图 · 外形 "+size.map(function(n){return f(n);}).join(" × ")+" mm",2.6)+"</g></svg>";
+  return {svg:svg,views:views,scale:scale,ratio:ratio,paper:paper,size:size,width:W,height:H};
+}
+var cmDrawingState=null,cmDrawingToken=0,cmDrawingWorker=null;
+function cmDrawingClose(){var box=document.getElementById("cmDrawing");if(box)box.hidden=true;cmDrawingToken++;if(cmDrawingWorker){cmDrawingWorker.terminate();cmDrawingWorker=null;}}
+function cmDrawingOpen(id){var rec=customModels.filter(function(r){return r.id===id;})[0];if(!rec)return false;try{cmEnsureUnion(rec);}catch(e){cmToast("出图失败："+e.message,4200);return false;}cmDrawingState={id:id,hidden:true,center:false,paper:"A4",scale:0,front:"front",result:null};cmDrawingEnsure();document.getElementById("cmDrawing").hidden=false;cmDrawingRender();return true;}
+function cmDrawingEnsure(){
+  if(document.getElementById("cmDrawing"))return;var css=document.createElement("style");css.textContent="#cmDrawing{position:fixed;inset:0;z-index:220;background:#eef2f7;color:#203046;display:flex;flex-direction:column;font:13px system-ui}#cmDrawing[hidden]{display:none}#cmDrawing .cd-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px;background:white;border-bottom:1px solid #d4deeb}#cmDrawing button,#cmDrawing select{border:1px solid #cbd7e6;background:white;border-radius:7px;padding:7px;color:#26486f}#cmDrawingPreview{flex:1;min-height:0;overflow:auto;padding:14px;touch-action:pan-x pan-y}#cmDrawingPreview svg{display:block;width:100%;min-width:560px;height:auto;max-height:none;box-shadow:0 4px 20px #20304622}#cmDrawing .cd-note{padding:7px 12px;background:white;color:#687b92;font-size:11px}#cmDrawingStatus{margin-right:auto}#cmDrawingExport:disabled{opacity:.4}";document.head.appendChild(css);
+  var box=document.createElement("section");box.id="cmDrawing";box.hidden=true;box.innerHTML='<div class="cd-head"><button id="cmDrawingClose">返回</button><b>标准三视图</b><select id="cmDrawingPaper"><option>A4</option><option>A3</option></select><select id="cmDrawingScale"><option value="0">自动比例</option><option value="2">2:1</option><option value="1">1:1</option><option value="0.5">1:2</option><option value="0.2">1:5</option><option value="0.1">1:10</option></select><select id="cmDrawingFront"><option value="front">主视：前</option><option value="back">主视：后</option><option value="left">主视：左</option><option value="right">主视：右</option><option value="top">主视：上</option><option value="bottom">主视：下</option></select><label><input id="cmDrawingHidden" type="checkbox" checked> 隐线</label><span id="cmDrawingStatus"></span><button id="cmDrawingExport" disabled>导出 SVG</button></div><div id="cmDrawingPreview"></div><div class="cd-note">第一角投影：俯视在下、左视在右；长对正、高平齐、宽相等。粗实线 0.5 mm，细虚线 0.25 mm。曲线精度取决于保存网格；不自动推断孔轴、公差或加工尺寸。SVG 按实际大小打印。</div>';document.body.appendChild(box);
+  document.getElementById("cmDrawingClose").addEventListener("click",cmDrawingClose);
+  ["Paper","Scale","Front","Hidden"].forEach(function(k){document.getElementById("cmDrawing"+k).addEventListener("change",function(){cmDrawingState.paper=document.getElementById("cmDrawingPaper").value;cmDrawingState.scale=Number(document.getElementById("cmDrawingScale").value);cmDrawingState.front=document.getElementById("cmDrawingFront").value;cmDrawingState.hidden=document.getElementById("cmDrawingHidden").checked;cmDrawingRender();});});
+  document.getElementById("cmDrawingExport").addEventListener("click",function(){
+    var r=cmDrawingState&&cmDrawingState.result;if(!r)return;var rec=customModels.filter(function(r){return r.id===cmDrawingState.id;})[0];if(!rec)return;
+    var filename=(rec.name||"自建模型").replace(/[\\/:*?"<>|]/g,"_")+"-三视图.svg";
+    try{if(window.ConeLabFiles&&typeof window.ConeLabFiles.saveSvg==="function"){window.ConeLabFiles.saveSvg(filename,r.svg);return;}
+      var blob=new Blob([r.svg],{type:"image/svg+xml;charset=utf-8"}),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url);},10000);
+    }catch(e){document.getElementById("cmDrawingStatus").textContent="导出失败："+e.message;}
+  });
+}
+function cmDrawingOriented(data,front){if(!front||front==="front")return data;var d={p:[],g:data.g};for(var i=0;i<data.p.length;i+=3){var x=data.p[i],y=data.p[i+1],z=data.p[i+2],a=front==="back"?[-x,y,-z]:front==="left"?[z,y,-x]:front==="right"?[-z,y,x]:front==="top"?[x,-z,y]:[x,z,-y];d.p.push(a[0],a[1],a[2]);}return d;}
+function cmDrawingRender(){
+  if(!cmDrawingState)return;var token=++cmDrawingToken,st=cmDrawingState,status=document.getElementById("cmDrawingStatus"),preview=document.getElementById("cmDrawingPreview"),button=document.getElementById("cmDrawingExport");st.result=null;button.disabled=true;preview.innerHTML="";status.textContent="正在生成投影与消隐…";
+  document.getElementById("cmDrawingPaper").value=st.paper;document.getElementById("cmDrawingScale").value=String(st.scale);document.getElementById("cmDrawingFront").value=st.front;document.getElementById("cmDrawingHidden").checked=st.hidden;
+  if(cmDrawingWorker){cmDrawingWorker.terminate();cmDrawingWorker=null;}
+  function done(result,error){if(token!==cmDrawingToken)return;if(error){status.textContent="出图失败："+error;return;}st.result=result;preview.innerHTML=result.svg;status.textContent=result.paper+" · "+result.ratio;button.disabled=false;}
+  var rec=customModels.filter(function(r){return r.id===st.id;})[0];if(!rec){done(null,"模型已被删除");return;}
+  var data=cmDrawingOriented(rec.geo,st.front),options={paper:st.paper,scale:st.scale,hidden:st.hidden,center:false};
+  function fallback(){setTimeout(function(){if(token!==cmDrawingToken)return;try{done(cmDrawingBuild(data,rec.name,options));}catch(e){done(null,e.message);}},40);}
+  if(typeof Worker==="function")try{
+    // Same geometry algorithm in a worker. Only the two geometry accessors below are needed.
+    var source='var CUSTOM_MAX_TRIS='+CUSTOM_MAX_TRIS+';var THREE={Vector3:function(x,y,z){this.x=x;this.y=y;this.z=z;}};function cmGeomFromData(d){var a=new Float32Array(d.p);return {getAttribute:function(){return {count:a.length/3,getX:function(i){return a[i*3];},getY:function(i){return a[i*3+1];},getZ:function(i){return a[i*3+2];}};},dispose:function(){}};}\n'+cmSolidEdges.toString()+'\n'+escapeHtmlSafe.toString()+'\n'+cmDrawingMergeNear.toString()+'\n'+cmDrawingBuild.toString()+'\nonmessage=function(e){try{postMessage({result:cmDrawingBuild(e.data.data,e.data.name,e.data.opt)});}catch(err){postMessage({error:err.message});}};';
+    var url=URL.createObjectURL(new Blob([source],{type:"text/javascript"})),worker=new Worker(url);URL.revokeObjectURL(url);cmDrawingWorker=worker;
+    worker.onmessage=function(e){worker.terminate();if(cmDrawingWorker===worker)cmDrawingWorker=null;done(e.data.result,e.data.error);};
+    worker.onerror=function(){worker.terminate();if(cmDrawingWorker===worker)cmDrawingWorker=null;if(token===cmDrawingToken)fallback();};
+    worker.postMessage({data:data,name:rec.name,opt:options});
+  }catch(e){fallback();}else fallback();
+}
+
 function cmRenderList(){
   var box=document.getElementById("cmList"); if(!box) return;
   box.innerHTML="";
@@ -10644,6 +11219,7 @@ function cmRenderList(){
       (n?(' · 已放置 '+n+' 个'):'')+
       ' · '+(r.tris||0)+' 个三角面 · 创建于 '+escapeHtmlSafe(new Date(r.ts==null?Date.now():r.ts).toLocaleString())+'</div>'+
       '<div class="cm-irow"><button data-act="rename" data-id="'+escapeHtmlSafe(r.id)+'">改名</button>'+
+      '<button data-act="drawing" data-id="'+escapeHtmlSafe(r.id)+'">标准三视图</button>'+
       '<button data-act="export" data-id="'+escapeHtmlSafe(r.id)+'">导出 JSON</button>'+
       '<button data-act="delete" data-id="'+escapeHtmlSafe(r.id)+'">删除</button></div>';
     box.appendChild(it);
@@ -10748,15 +11324,19 @@ function cmInitUI(){
   });
   document.addEventListener("keydown",function(event){
     if(event.key!=="Escape") return;
-    if(_cmDeleteId!==null) cmCloseDelete();
+    var dr=document.getElementById("cmDrawing");
+    if(dr && !dr.hidden) cmDrawingClose();
+    else if(_cmDeleteId!==null) cmCloseDelete();
     else if(_cmRenameId!==null) cmCloseRename();
     else cmCloseOverlay();
   });
   var save=document.getElementById("btnSaveCustom");
   if(save) save.addEventListener("click",function(){
-    var data=cmBakeData();
-    if(!data){ cmToast("当前没有可保存的实体（先拼装或切割出实体）",2800); return; }
-    cmOpenDlg(data,cmOwner);
+    try {
+      var data=cmBakeData();
+      if(!data){ cmToast("当前没有可保存的实体（先拼装或切割出实体）",2800); return; }
+      cmOpenDlg(data,cmOwner);
+    } catch(e) { cmToast("保存失败："+(e && e.message ? e.message : "未知错误"),4200); }
   });
   var cancel=document.getElementById("cmCancel");
   if(cancel) cancel.addEventListener("click",cmCloseDlg);
@@ -10800,7 +11380,9 @@ function cmInitUI(){
     }
     var rec=null; customModels.forEach(function(r){ if(r.id===id) rec=r; });
     if(!rec) return;
-    if(act==="rename"){
+    if(act==="drawing"){
+      cmDrawingOpen(id);
+    } else if(act==="rename"){
       cmOpenRename(id);
     } else if(act==="export"){
       cmDownloadJSON(id);
@@ -10818,6 +11400,7 @@ function cmAutoSave(data, key, owner){
     cmToast("自动保存失败：当前实体数据为空或超过模型面数上限",3600); return null;
   }
   if(!key){ cmToast("自动保存失败：缺少会话标识",3600); return null; }
+  try{data=cmUnionData(data);}catch(e){cmToast("自动保存失败："+e.message,4200);return null;}
   var idx=-1;
   customModels.forEach(function(r,i){ if(r.autoKey===key) idx=i; });
   var previous=idx<0 ? null : customModels[idx];
@@ -10843,9 +11426,14 @@ window.ConeLabCustom = {
     if(matrix) tris.forEach(function(t){ t.forEach(function(v){ v.p.applyMatrix4(matrix); }); });
     return cmGeomData(tris);
   },
+  drawing: function(id,opt){var r=customModels.filter(function(r){return r.id===id;})[0];if(!r)throw Error("模型不存在");cmEnsureUnion(r);return cmDrawingBuild(cmDrawingOriented(r.geo,opt&&opt.front),r.name,opt);},
+  openDrawing: cmDrawingOpen,
   autoSave: cmAutoSave,
   save: function(data, scope, name, owner){ return cmSaveGeometry(data,scope,name,owner); },
-  saveVisible: function(scope,name){ return cmSaveGeometry(cmBakeData(),scope,name,cmOwner); },
+  saveVisible: function(scope,name){
+    try { return cmSaveGeometry(cmBakeData(),scope,name,cmOwner); }
+    catch(e) { cmToast("保存失败："+(e && e.message ? e.message : "未知错误"),4200); return null; }
+  },
   list: function(){ return customModels.map(function(r){ return {id:r.id,name:r.name,owner:r.owner,
       scope:r.scope,tris:r.tris,pLen:r.geo.p.length}; }); },
   place: cmPlace,
@@ -12389,7 +12977,7 @@ root.innerHTML = [
 '<footer class="cl-foot">',
 '  <button id="clSketch" class="on">草图绘制</button>',
 '  <button id="clUndo">↶</button><button id="clRedo">↷</button>',
-'  <button id="clFront">正视</button><button id="clSaveCustom" title="保存当前剩余实体为自建模型">存为自建</button><button id="clClear" style="color:#c0392b;border-color:#eec3c1">清空</button>',
+'  <button id="clTreeToggle">设计树</button><button id="clFront">正视</button><button id="clSaveCustom" title="保存当前剩余实体为自建模型">存为自建</button><button id="clClear" style="color:#c0392b;border-color:#eec3c1">清空</button>',
 '</footer>'
 ].join("");
 document.body.appendChild(root);
@@ -12540,7 +13128,6 @@ function planeMatrixOn(pl) {
   m.setPosition(V3(pl.origin));
   return m;
 }
-function planeMatrix() { return planeMatrixOn(plane()); }
 /* 相机转到当前基准面的正视方向（进入草图即看到该面的“图纸视角”）。
    v33.43 bug1：原来沿用当前 zoom 计算距离 —— 基准面缩小（zoom 远小于 1）再旋转后，
    dist = 视锥半高/zoom * 3 会远超相机远平面（4000），整个场景被裁掉 → 基准面“消失”。
@@ -12657,6 +13244,14 @@ function rotPt(p, c, ang) {
   var co = Math.cos(ang), si = Math.sin(ang), x = p.x - c.x, y = p.y - c.y;
   return point(c.x + x * co - y * si, c.y + x * si + y * co);
 }
+function cadCurveSegments(radius, sweep) {
+  radius=Math.abs(radius);sweep=Math.abs(sweep===undefined?Math.PI*2:sweep);
+  if(!(radius>0)||!isFinite(radius)||!isFinite(sweep))return 64;
+  var step=2*Math.acos(Math.max(-1,Math.min(1,1-0.01/radius)));
+  var count=Math.max(4,Math.ceil(Math.max(64*sweep/(Math.PI*2),sweep/step)/4)*4);
+  if(!isFinite(count)||count>4096)throw new Error("曲线过大，无法在安全面数内满足 0.01mm 弦高精度");
+  return count;
+}
 function resample(e) {
   var d = e.def, pts = [], i, k, a;
   if (e.kind === "line") {
@@ -12667,15 +13262,17 @@ function resample(e) {
     var h = d.size / 2;
     pts = [point(-h, -h), point(h, -h), point(h, h), point(-h, h)].map(function (q) { var r = rotPt(q, point(0, 0), d.rot || 0); return point(r.x + d.cx, r.y + d.cy); });
   } else if (e.kind === "circle") {
-    for (i = 0; i < 64; i++) { a = i * Math.PI * 2 / 64; pts.push(point(d.cx + d.r * Math.cos(a), d.cy + d.r * Math.sin(a))); }
+    var cn=cadCurveSegments(d.r);
+    for (i = 0; i < cn; i++) { a = i * Math.PI * 2 / cn; pts.push(point(d.cx + d.r * Math.cos(a), d.cy + d.r * Math.sin(a))); }
   } else if (e.kind === "ellipse") {
-    for (i = 0; i < 64; i++) {
-      a = i * Math.PI * 2 / 64;
+    var en=cadCurveSegments(Math.max(d.rx,d.ry));
+    for (i = 0; i < en; i++) {
+      a = i * Math.PI * 2 / en;
       var ex = d.rx * Math.cos(a), ey = d.ry * Math.sin(a), ro = d.rot || 0;
       pts.push(point(d.cx + ex * Math.cos(ro) - ey * Math.sin(ro), d.cy + ex * Math.sin(ro) + ey * Math.cos(ro)));
     }
   } else if (e.kind === "arc") {
-    var sweep = d.a1 - d.a0, n = Math.max(10, Math.ceil(Math.abs(sweep) / 0.06));
+    var sweep = d.a1 - d.a0, n = Math.max(10, cadCurveSegments(d.r,sweep));
     for (i = 0; i <= n; i++) { a = d.a0 + sweep * i / n; pts.push(point(d.cx + d.r * Math.cos(a), d.cy + d.r * Math.sin(a))); }
   } else if (e.kind === "spline") {
     var raw = d.pts || [], sub = 8;
@@ -12693,7 +13290,7 @@ function resample(e) {
       pts.push(raw[raw.length - 1]);
     }
   } else if (e.kind === "slot") {
-    var half = d.len / 2, ar = d.r, ro2 = d.rot || 0, m = 16;
+    var half = d.len / 2, ar = d.r, ro2 = d.rot || 0, m = cadCurveSegments(d.r,Math.PI);
     for (i = 0; i <= m; i++) { a = -Math.PI / 2 + Math.PI * i / m; pts.push(rotPt(point(half + ar * Math.cos(a), ar * Math.sin(a)), point(0, 0), ro2)); }
     for (i = 0; i <= m; i++) { a = Math.PI / 2 + Math.PI * i / m; pts.push(rotPt(point(-half + ar * Math.cos(a), ar * Math.sin(a)), point(0, 0), ro2)); }
     for (i = 0; i < pts.length; i++) { pts[i] = point(pts[i].x + d.cx, pts[i].y + d.cy); }
@@ -13152,7 +13749,9 @@ function skLine(ptsWorld, color, opacity) {
 }
   /* 各基准面的草图线框（e.pl 归属） */
   var byPlane = {};
-  S.entities.forEach(function (e) { (byPlane[e.pl] = byPlane[e.pl] || []).push(e); });
+  /* v33.85: model inspection hides unselected sketch overlays, so circles behind
+     a bore do not appear as extra edges through the solid. Selection/editing keeps them. */
+  S.entities.forEach(function (e) { if (!S.sketchOn && S.solid && !e.sel) return; (byPlane[e.pl] = byPlane[e.pl] || []).push(e); });
   Object.keys(byPlane).forEach(function (pid) {
     var pl = planeById(pid), g = new CL_T.Group();
     var off = 0.08, segs = [], selSegs = [], selPts = [];
@@ -13184,6 +13783,7 @@ function skLine(ptsWorld, color, opacity) {
   );
   op0.renderOrder = 22;
   org.add(op0);
+  org.visible = S.sketchOn || !S.solid;
   S.scene3.add(org);
   S.skGroups.__origin = org;
   refreshDyn();
@@ -14820,7 +15420,7 @@ function geomToCSG(g0) {
   }
   return CL_CSG.fromPolygons(polys);
 }
-function csgGeom(csg) {
+function csgGeom(csg, precise) {
   var ps = csg.toPolygons(), out = [], i, k;
   /* v33.55：① 丢掉零面积三角形（BSP 在两块曲面相切处必然留下退化成线的三角）；
      ② 多边形不再"从 0 号顶点扇形"三角化，改成**从形心扇形**。
@@ -14830,14 +15430,10 @@ function csgGeom(csg) {
     var ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
     var vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
     var nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    var cr = Math.sqrt(nx * nx + ny * ny + nz * nz), A = cr / 2;
-    if (cr < 2e-4) return;                                  // 面积 < 1e-4：退化成线，不出
-    /* 针状三角：两个顶点只差 0.002mm、第三条边却有 20mm（BSP 切出来的 needle）。
-       它面积小得像不存在，却会在面上拉出一条发丝 → 直接不要（缺口 0.002mm 看不见）。 */
-    var e1 = ux * ux + uy * uy + uz * uz, e2 = vx * vx + vy * vy + vz * vz;
-    var wx = c.x - b.x, wy = c.y - b.y, wz = c.z - b.z, e3 = wx * wx + wy * wy + wz * wz;
-    var mx2 = Math.max(e1, e2, e3);
-    if (A < 0.05 && A / mx2 < 1e-4) return;
+    /* v33.86：细长三角形仍是真实面。按长宽比删面会留下裂缝，裂缝两侧就成为假棱。
+       只剔除双精度下共线的面，不按面积/长宽比降面。 */
+    var cr = Math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (!(cr > 1e-12)) return;
     out.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
   }
   for (i = 0; i < ps.length; i++) {
@@ -14865,10 +15461,16 @@ function csgGeom(csg) {
     for (k = 0; k < n; k++) push(mid, v[k].pos, v[(k + 1) % n].pos);
   }
   var g = new CL_T.BufferGeometry();
-  g.setAttribute("position", new CL_T.Float32BufferAttribute(out, 3));
+  g.setAttribute("position", precise ? new CL_T.BufferAttribute(new Float64Array(out), 3) : new CL_T.Float32BufferAttribute(out, 3));
   g.computeVertexNormals(); g.computeBoundingBox(); g.computeBoundingSphere();
   g.userData.tris = out.length / 9;
   return g;
+}
+/* 保存从 CSG 双精度坐标重新导出，避免复用 GPU 的 Float32 显示缓冲。 */
+function cadGeometryData(api) {
+  var g=csgGeom(S.solid,true);
+  try { return api.geomData(g,new CL_T.Matrix4().makeRotationX(-Math.PI/2).multiply(S.mesh.matrixWorld)); }
+  finally { g.dispose(); }
 }
 function polyArea(p) {
   var a = 0;
@@ -15165,7 +15767,6 @@ function loopsFromList(list) {
   loops.sort(function (a, b) { return b.area - a.area; });
   return loops;
 }
-function loopsFromSketch(useSelected) { return loopsFromList(collectSketch(useSelected, S.planeId)); }
 function shapeFromLoop(l) {
   var sh = new CL_T.Shape(l.pts.map(function (p) { return new CL_T.Vector2(p.x, p.y); }));
   l.holes.forEach(function (h) {
@@ -15260,7 +15861,8 @@ function revolveLoops(loops, pl, ax, ac, angleDeg) {
   var axis = ax, center = ac;
   var radial = point(-axis.y, axis.x);
   var ang = Math.max(1, Math.min(360, angleDeg)) * Math.PI / 180;
-  var steps = Math.max(8, Math.round(48 * ang / (Math.PI * 2)));
+  var maxRadius=0;loops.forEach(function(l){l.pts.forEach(function(p){maxRadius=Math.max(maxRadius,Math.abs((p.x-center.x)*radial.x+(p.y-center.y)*radial.y));});});
+  var steps = Math.max(8,cadCurveSegments(maxRadius,ang));
   var origin = V3(pl.origin), au = V3(pl.u), av = V3(pl.v), an = V3(pl.n);
   var auv = au.clone().multiplyScalar(axis.x).add(av.clone().multiplyScalar(axis.y));
   var ruv = au.clone().multiplyScalar(radial.x).add(av.clone().multiplyScalar(radial.y));
@@ -15354,6 +15956,7 @@ function rebuildFeatures() {
   }
   S.features.forEach(function (ft) {
     ft.error = "";
+    if (ft.suppressed) return;
     try {
       if (ft.t === "ext" || ft.t === "rev") {
         var list = featureSketchList(ft);
@@ -15379,20 +15982,24 @@ function rebuildFeatures() {
         if (!c) throw new Error("特征没有生成实体，请检查起点与终点厚度");
         /* bug2：布尔语义改为「自动」—— 无实体新建、有实体合并；
            只有明确「切除」才相减。旧值 'new' 兼容为自动。 */
+        if (!solid && ft.bool === "cut") throw new Error("切除特征缺少前序实体");
         if (!solid) solid = c;
         else if (ft.bool === "cut") solid = solid.subtract(c);
         else solid = solid.union(c);
       } else if (ft.t === "hole") {
         /* v33.83：孔优先按「面引用 + UV」重新定位 —— 草图/厚度一改，孔跟着面走；
            解析不出来（挂在旋转体/圆角面上，或老记录没有 att）就用存的世界坐标快照。 */
-        if (solid) solid = solid.subtract(holeCSGOn(holeAttPlane(ft) || ft.pl, ft.cfg, solid));
+        if (!solid) throw new Error("孔特征缺少前序实体");
+        solid = solid.subtract(holeCSGOn(holeAttPlane(ft) || ft.pl, ft.cfg, solid));
       } else if (ft.t === "mirror") {
+        if (!solid) throw new Error("镜像特征缺少前序实体");
         /* v33.47 特征镜像：把「到此为止」的实体按镜像面翻一份再合并 */
         if (solid) {
           var mir = mirrorCSG(solid, ft.pl);
           if (mir) solid = ft.merge === false ? mir : solid.union(mir);
         }
       } else if (ft.t === "fillet") {
+        if (!solid) throw new Error("圆角特征缺少前序实体");
         if (solid) {
           /* v33.51 bug4：支持整条棱链（曲线棱），逐段扫掠逐段相减。
              v33.54 bug2：特征里存的是**拾取那一刻的世界坐标棱段** —— 草图/模型一移动，
@@ -15461,6 +16068,7 @@ function rebuildFeatures() {
   }
   S.solid = solid;
   rebuild3D();
+  renderDesignTree();
 }
 function markDirty() {
   S.constraints = S.constraints.filter(function (c) { return constraintEntity(c.a) && (!c.b || constraintEntity(c.b)); });
@@ -15911,6 +16519,7 @@ function chainSweepCutter(csg, segs, radius, opt) {
       var dt2 = Math.max(-1, Math.min(1, segDir[n - 1].dot(segDir[0])));
       if (Math.acos(dt2) > maxTurn) maxTurn = Math.acos(dt2);
     }
+    if (maxTurn > 30 * Math.PI / 180) return null;
     ringStep = 1;
     if (maxTurn > 1e-3) ringStep = Math.max(1, Math.floor((16 * Math.PI / 180) / maxTurn));
     ringStep = Math.min(ringStep, Math.max(1, Math.floor(N / 8)));   // 至少 8 环
@@ -16230,7 +16839,8 @@ function cornerBallCutter(csg, pt, r, extAxis) {
      ★ 不能用 CL_CSG.sphere：它极轴固定世界 ±y，极点会压在球面三角的顶点（正是与面内切的
        切点）上，那一圈小平面几乎与实体大面共面 → BSP 一次拉出 45mm 碎三角。
        八面体细分球的六个极点正好落在 ±u0/±u1/±u2，切点周围的面片倾斜 90°/n，永远不会近平行。 */
-  var ball = CL_CSG.fromPolygons(octaBallPolys(cc, rad, u0, u1, u2, O.sphN));
+  var ballR = (extK < 0) ? rad * 1.0018 : rad;
+  var ball = CL_CSG.fromPolygons(octaBallPolys(cc, ballR, u0, u1, u2, O.sphN));
   var cut = box.subtract(ball);
   if (extK >= 0) {
     var oth = [0, 1, 2].filter(function (k) { return k !== extK; });
@@ -16580,12 +17190,12 @@ function holeCSGOn(pl, cfg, solid) {
   var a = o.clone().addScaledVector(dir, -HOLE_OUT);
   var thruLen = Math.max(60, solidDiagOf(solid) + 10);
   var b = o.clone().addScaledVector(dir, through ? thruLen : depth);
-  var c = CL_CSG.cylinder({ start: [a.x, a.y, a.z], end: [b.x, b.y, b.z], radius: r, slices: 32 });
+  var c = CL_CSG.cylinder({ start: [a.x, a.y, a.z], end: [b.x, b.y, b.z], radius: r, slices: cadCurveSegments(r) });
   if (cfg.type === "counterbore") {
     var cbD = Math.max(d + 0.2, num(cfg.cbD, d + 4));
     var cbDepth = Math.max(0.1, num(cfg.cbDepth, 4));
     var b2 = o.clone().addScaledVector(dir, cbDepth);
-    c = c.union(CL_CSG.cylinder({ start: [a.x, a.y, a.z], end: [b2.x, b2.y, b2.z], radius: cbD / 2, slices: 32 }));
+    c = c.union(CL_CSG.cylinder({ start: [a.x, a.y, a.z], end: [b2.x, b2.y, b2.z], radius: cbD / 2, slices: cadCurveSegments(cbD/2) }));
   } else if (cfg.type === "countersink") {
     var ang = num(cfg.csAngle, 90); if (!(ang > 5 && ang < 175)) ang = 90;
     var cbD2 = Math.max(d + 0.2, num(cfg.cbD, d + 4));
@@ -16595,7 +17205,7 @@ function holeCSGOn(pl, cfg, solid) {
       var rTop = r + (h + HOLE_OUT) * half;
       /* ★ 局部 +z 就是「钻进材料的方向」（见 holeCSGOn 里 a/b 的取法）：
          所以**大端在 -HOLE_OUT（表面外）**、小端在 +h（材料内），别照搬旧版把符号写反。 */
-      var g = new CL_T.CylinderGeometry(r, rTop, h + HOLE_OUT, 32, 1, false);
+      var g = new CL_T.CylinderGeometry(r, rTop, h + HOLE_OUT, cadCurveSegments(Math.max(r,rTop)), 1, false);
       g.rotateX(Math.PI / 2);                  // 轴 +Y → +Z（radiusTop 落在 +z）
       g.translate(0, 0, (h - HOLE_OUT) / 2);   // → 跨 z∈[-HOLE_OUT, +h]
       g.applyMatrix4(holeFrameOn(o, dir, pl));
@@ -16851,15 +17461,6 @@ function holeAttCheck(att, cfg, P) {
     .addScaledVector(V3(rp.v).normalize(), num(cfg.y, 0));
   return o.distanceTo(P) < 0.05;
 }
-/* att 当前的世界落点（含卡片 U/V 偏移）—— 给预览/调试用 */
-function holeAttPoint(ft) {
-  var rp = holeAttPlane(ft);
-  if (!rp) return null;
-  var c = (ft && ft.cfg) || {};
-  return V3(rp.origin)
-    .addScaledVector(V3(rp.u).normalize(), num(c.x, 0))
-    .addScaledVector(V3(rp.v).normalize(), num(c.y, 0));
-}
 function holeAttLabel(att) {
   return !att ? "" : (att.k === "cap" ? "端面" : att.k === "wall" ? "侧壁" : "");
 }
@@ -17109,6 +17710,8 @@ function solidEdges(g, deg) {
     /* 上限按最大支持半径 R20 的 16 段弦长（≈1.96mm）留余量取 2.5mm。
        真棱（相切线/端面边）通常 >2.5mm，且方向 ∥ n1×n2 的判据本身已很严格。 */
     if (L < 1e-6 || L > 2.5) return false;
+    // 高精度圆周会产生短的 90° 真棱，只有浅二面角才可能是曲面离散缝。
+    if(n1[0]*n2[0]+n1[1]*n2[1]+n1[2]*n2[2] < Math.cos(40*Math.PI/180)) return false;
     var cx = n1[1] * n2[2] - n1[2] * n2[1], cy = n1[2] * n2[0] - n1[0] * n2[2], cz = n1[0] * n2[1] - n1[1] * n2[0];
     var cl = Math.sqrt(cx * cx + cy * cy + cz * cz);
     if (cl < 1e-6) return false;
@@ -17197,6 +17800,67 @@ function loop3D() {
 /* --------------------------------------------------------------------------
  * 12. 右侧属性面板
  * ------------------------------------------------------------------------ */
+
+/* v33.86: feature history, using the existing ordered feature evaluator. */
+var treeBox = document.createElement("aside"); treeBox.id="clDesignTree"; stage.appendChild(treeBox);
+var treeSelected=null, treeOpen=window.innerWidth>=900, treeGroups={planes:true,sketches:true,features:true};
+var treeCss=document.createElement("style"); treeCss.textContent=
+"#clDesignTree{position:absolute;left:8px;top:8px;bottom:42px;width:234px;z-index:9;overflow:auto;background:rgba(255,255,255,.97);border:1px solid #d5deea;border-radius:12px;padding:9px;box-shadow:0 4px 16px #24385122;font-size:12px;touch-action:pan-y}#clDesignTree[hidden]{display:none}#clDesignTree h4{margin:4px 0 8px;display:flex;justify-content:space-between}#clDesignTree button{border:1px solid #d5deea;background:#f6f8fc;color:#304e73;border-radius:5px;min-height:28px;cursor:pointer}#clDesignTree .dt-group{width:100%;text-align:left;margin-top:6px;font-weight:600}#clDesignTree .dt-node{display:block;width:100%;text-align:left;margin:3px 0;padding:5px 6px 5px 14px;overflow:hidden;text-overflow:ellipsis}#clDesignTree .dt-node.on{background:#e4edff;border-color:#79a0ee}#clDesignTree .dt-node.suppressed{color:#8b98aa;text-decoration:line-through}#clDesignTree .dt-error{color:#b53e39}#clDesignTree label{display:flex;gap:5px;align-items:center;margin:5px 0}#clDesignTree input,#clDesignTree select{width:118px;min-width:0;border:1px solid #ccd7e4;border-radius:4px;padding:5px}#clDesignTree .dt-actions{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}#clDesignTree small{display:block;color:#72839a;line-height:1.5;margin:5px 0}@media(max-width:600px){#clDesignTree{width:min(246px,calc(100% - 38px));bottom:8px}}";
+document.head.appendChild(treeCss);
+function treeIds(){var used={};S.features.forEach(function(f){if(f.id)used[f.id]=true;});var n=1;S.features.forEach(function(f){if(!f.id){while(used["ft"+n])n++;f.id="ft"+n++;used[f.id]=true;}});}
+function treeFeatureName(f,i){return f.name || ({ext:f.bool==="cut"?"拉伸切除":"拉伸",rev:"旋转",hole:"孔",mirror:"特征镜像",fillet:"圆角"}[f.t]||"特征")+" "+(i+1);}
+function treeData(){treeIds();return {planes:copyObj(S.planes),sketches:S.entities.map(function(e){return {id:e.id,kind:e.kind,plane:e.pl,usedBy:S.features.filter(function(f){return (f.ids||[]).indexOf(e.id)>=0;}).map(function(f){return f.id;})};}),features:S.features.map(function(f,i){return {id:f.id,name:treeFeatureName(f,i),type:f.t,suppressed:!!f.suppressed,error:f.error||"",sketches:(f.ids||[]).slice(),plane:f.pl&&f.pl.id,previous:i?S.features[i-1].id:null};})};}
+function treeSelect(kind,id){
+  treeSelected={kind:kind,id:id};
+  if(kind==="plane"){S.planeId=id;facePlane(true);}
+  if(kind==="sketch"){var e=constraintEntity(id);if(!e)return false;S.planeId=e.pl;S.entities.forEach(function(q){q.sel=q.id===id;});S.inspOpen=true;syncInsp();}
+  if(kind==="feature"){var f=S.features.filter(function(q){return q.id===id;})[0];if(!f)return false;if(f.pl&&planeById(f.pl.id))S.planeId=f.pl.id;S.entities.forEach(function(e){e.sel=(f.ids||[]).indexOf(e.id)>=0;});}
+  refreshAll();return true;
+}
+function treeChange(id,action,value){
+  flushRebuild();treeIds();var i=S.features.findIndex(function(f){return f.id===id;});if(i<0)return false;
+  var before=captureState(),f=S.features[i];
+  try{
+    if(action==="rename"){var name=String(value||"").trim();if(!name||name.length>60)throw Error("名称需为 1–60 个字符");f.name=name;}
+    else if(action==="suppress")f.suppressed=value===undefined?!f.suppressed:!!value;
+    else if(action==="delete"){S.features.splice(i);treeSelected=null;}
+    else if(action==="parameter"){
+      var key=value.key,v=Number(value.value),cfg=f.t==="hole"?f.cfg:f.t==="fillet"?f:f.p;
+      var allowed=f.t==="ext"?["start","end"]:f.t==="rev"?["angle"]:f.t==="hole"?["d","depth","cbD","cbDepth","csAngle","through"]:f.t==="fillet"?["radius"]:[];
+      if(allowed.indexOf(key)<0||!cfg||!isFinite(v))throw Error("参数无效");
+      if(key!=="start"&&key!=="end"&&key!=="through"&&v<=0)throw Error("参数必须大于 0");
+      if(f.t==="fillet"&&(v<0.2||v>20))throw Error("圆角半径需在 0.2–20 mm 内");
+      if(key==="angle"&&(v<=0||v>360))throw Error("旋转角度需在 0–360° 内");
+      if(key==="csAngle"&&(v<20||v>160))throw Error("沉头角需在 20–160° 内");
+      cfg[key]=key==="through"?!!v:v;
+      if(f.t==="ext"&&Math.abs(cfg.end-cfg.start)<1e-6)throw Error("拉伸厚度不能为 0");
+    }else return false;
+    if(action!=="rename"){
+      rebuildFeatures();var failed=S.features.filter(function(q){return !q.suppressed&&q.error;})[0];if(failed)throw Error(failed.error);
+    }
+    pushState(before);refreshAll();return true;
+  }catch(e){restore(before);toast("修改已回滚："+e.message);return false;}
+}
+function renderDesignTree(){
+  if(!treeBox)return;treeBox.hidden=!treeOpen;if(!treeOpen)return;
+  var d=treeData(),out='<h4>设计树 <button data-dt-close="1">收起</button></h4><small>按序重建 · 选特征看引用草图及参数</small>';
+  function group(key,title,items,kind){out+='<button class="dt-group" data-dt-group="'+key+'">'+(treeGroups[key]?"▾ ":"▸ ")+title+' ('+items.length+')</button>';if(treeGroups[key])items.forEach(function(q,i){var selected=treeSelected&&treeSelected.kind===kind&&treeSelected.id===q.id;var name=kind==="sketch"?(TOOL_NAME[q.kind]||q.kind)+" · "+q.id:kind==="feature"?q.name:q.name;out+='<button class="dt-node'+(selected?' on':'')+(q.suppressed?' suppressed':'')+'" data-dt-kind="'+kind+'" data-dt-id="'+esc(q.id)+'">'+esc(name)+(q.error?' ⚠':'')+'</button>';if(kind==="feature"&&selected){out+='<small>基准面：'+esc(q.plane||"前序实体")+'<br>引用草图：'+esc(q.sketches.join(", ")||"前序实体")+'</small>';}});}
+  group("planes","基准面",d.planes,"plane");group("sketches","草图",d.sketches,"sketch");group("features","特征历史",d.features,"feature");
+  var selected=treeSelected&&treeSelected.kind==="feature"?S.features.filter(function(q){return q.id===treeSelected.id;})[0]:null;
+  if(selected){var idx=S.features.indexOf(selected);out+='<hr><label>名称<input id="dtName" maxlength="60" value="'+esc(treeFeatureName(selected,idx))+'"></label>';
+    var cfg=selected.t==="hole"?selected.cfg:selected.t==="fillet"?selected:selected.p;
+    var fields=selected.t==="ext"?[["start","起点 mm"],["end","终点 mm"]]:selected.t==="rev"?[["angle","角度 °"]]:selected.t==="hole"?[["d","孔径 mm"],["depth","深度 mm"]]:selected.t==="fillet"?[["radius","半径 mm"]]:[];
+    fields.forEach(function(a){out+='<label>'+a[1]+'<input type="number" step="0.1" data-dt-param="'+a[0]+'" value="'+cfg[a[0]]+'"'+(a[0]==="depth"&&cfg.through?' disabled':'')+'></label>';});
+    if(selected.t==="hole")out+='<label>通孔<input type="checkbox" data-dt-param="through"'+(cfg.through?' checked':'')+'></label>';
+    if(selected.error)out+='<small class="dt-error">'+esc(selected.error)+'</small>';
+    out+='<div class="dt-actions"><button data-dt-action="suppress">'+(selected.suppressed?'恢复特征':'抑制特征')+'</button><button data-dt-action="delete">删除及后续…</button></div><small>抑制会重新计算后续实体；失败自动回滚。删除含所选及后续特征，可撤销。</small>';
+  }
+  treeBox.innerHTML=out;
+}
+treeBox.addEventListener("pointerdown",function(e){e.stopPropagation();});
+treeBox.addEventListener("click",function(e){var t=e.target,hit;if((hit=upAttr(t,"data-dt-close"))){treeOpen=false;renderDesignTree();return;}if((hit=upAttr(t,"data-dt-group"))){treeGroups[hit.val]=!treeGroups[hit.val];renderDesignTree();return;}if((hit=upAttr(t,"data-dt-kind"))){treeSelect(hit.val,hit.el.getAttribute("data-dt-id"));return;}if((hit=upAttr(t,"data-dt-action"))&&treeSelected){if(hit.val==="delete"){treeBox.innerHTML+='<div class="dt-actions"><button data-dt-confirm="1">确定删除所选及后续</button><button data-dt-cancel="1">取消</button></div>';return;}treeChange(treeSelected.id,hit.val);return;}if(upAttr(t,"data-dt-confirm")&&treeSelected)treeChange(treeSelected.id,"delete");if(upAttr(t,"data-dt-cancel"))renderDesignTree();});
+treeBox.addEventListener("change",function(e){if(!treeSelected)return;var t=e.target;if(t.id==="dtName")treeChange(treeSelected.id,"rename",t.value);else if(t.getAttribute("data-dt-param"))treeChange(treeSelected.id,"parameter",{key:t.getAttribute("data-dt-param"),value:t.type==="checkbox"?(t.checked?1:0):t.value});});
+
 function renderInspector() {
   var p = plane(), sel = selectedEntities(), f = S.feature, h = S.hole, np = S.newPlane;
   var curCnt = S.entities.filter(function (e) { return e.pl === p.id; }).length;
@@ -17305,7 +17969,7 @@ function renderInspector() {
 }
 function refreshAll() {
   if (!S.active) return;
-  ensure3D(); resizeView(); updateSketch3D(); renderInspector(); syncGridChip();
+  ensure3D(); resizeView(); updateSketch3D(); renderInspector(); syncGridChip(); renderDesignTree();
   if(window.ConeLabRecords) window.ConeLabRecords.update();
 }
 
@@ -17361,6 +18025,7 @@ window.addEventListener("keydown", function (ev) {
   }
   if (ev.key === "Escape") cancelDraw();
 });
+$("clTreeToggle").addEventListener("click", function () { treeOpen=!treeOpen; if(treeOpen && window.innerWidth<620){S.inspOpen=false;syncInsp();} renderDesignTree(); });
 $("clBack").addEventListener("click", function () { close(); });
 $("clUndo").addEventListener("click", undo);
 $("clRedo").addEventListener("click", redo);
@@ -17373,7 +18038,8 @@ $("clSaveCustom").addEventListener("click", function () {
   if (!api || !S.solid || !S.mesh) { toast("当前还没有可保存的实体"); return; }
   try {
     S.mesh.updateWorldMatrix(true, false);
-    var data = api.geomData(S.mesh.geometry, S.mesh.matrixWorld);
+    /* v33.85：建模台 Z 向上，实验室 Y 向上；保存时统一坐标基。 */
+    var data = cadGeometryData(api);
     if (!data) { toast("当前实体没有可保存的面"); return; }
     api.openDlg(data, "cad");
   } catch (e) { toast("保存失败：" + (e && e.message ? e.message : "未知错误")); }
@@ -17431,7 +18097,7 @@ function syncGridChip() {
 function doClear() {
   clearTimeout(S.rebuildTimer); S.rebuildTimer=0;
   cadAutoKey="cad-"+Date.now().toString(36)+Math.random().toString(36).slice(2,8); cadSavedGeometry="";
-  S.drag = null;
+  S.drag = null; treeSelected=null;
   S.entities = []; S.features = []; S.constraints = []; S.constraintSeq = 1; S.constraintError = ""; S.solid = null; S.pickedEdge = null; S.pickedEdges = [];
   S.planes = basePlanes(); S.planeId = "front";
   S.history.length = 0; S.future.length = 0;
@@ -17534,6 +18200,7 @@ window.addEventListener("resize", function () {
  * ------------------------------------------------------------------------ */
 var cadAutoKey = "cad-"+Date.now().toString(36)+Math.random().toString(36).slice(2,8), cadSavedGeometry = "", cadSavedModelId = null;
 function cadRecordState(){
+  treeIds();
   return {planes:copyObj(S.planes),entities:S.entities.map(function(e){ return {id:e.id,kind:e.kind,def:copyObj(e.def),pl:e.pl}; }),
     features:copyObj(S.features),seq:S.seq,planeId:S.planeId,constraints:copyObj(S.constraints),constraintSeq:S.constraintSeq};
 }
@@ -17558,7 +18225,7 @@ function cadAutoSave(){
     var api=window.ConeLabCustom;
     if(!api || !api.autoSave) throw new Error("自动保存接口不可用");
     S.mesh.updateWorldMatrix(true,false);
-    var data=api.geomData(S.mesh.geometry,S.mesh.matrixWorld);
+    var data=cadGeometryData(api);
     if(!data || !data.t) throw new Error("当前实体没有可保存的面");
     var signature=JSON.stringify(data);
     if(signature===cadSavedGeometry && api.list().some(function(r){ return r.id===cadSavedModelId && r.scope==="perm"; })) return true;
@@ -17605,6 +18272,10 @@ function close() {
   if(window.ConeLabSettings && window.ConeLabSettings.sync) window.ConeLabSettings.sync();
 }
 window.CADLab = {
+  designTree: treeData,
+  treeSelect: treeSelect,
+  treeChange: treeChange,
+  treeOpen: function(on){treeOpen=on!==false;renderDesignTree();},
   open: open,
   close: close,
   autoSave: cadAutoSave,
@@ -17749,7 +18420,7 @@ window.CADLab = {
       mouse: S.ctrl3 ? S.ctrl3.mouseButtons.LEFT : null
     };
   },
-  captureGeometry: function () { return S.solid ? csgGeom(S.solid) : null; },   // v33.61：给自建模型保存/测试用
+  captureGeometry: function () { return S.solid ? csgGeom(S.solid,true) : null; },   // v33.61：给自建模型保存/测试用
   save: function () { flushRebuild(); var d = cadRecordState(); d.solid = S.solid ? S.solid.clone() : null; return d; },
   load: function (d) {
     var pre = captureState();

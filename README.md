@@ -43,7 +43,7 @@ open  src/index.html        # macOS
 
 ### 作为 Android APK 运行
 
-从 [Releases](https://github.com/gugugaga-design/cone-lab/releases) 下载最新 `cone-lab-vX.apk`，传到手机安装即可（离线运行，不联网）。
+从 [Releases](https://github.com/gugugaga-design/cone-lab/releases) 下载 APK 离线安装，也可以下载 `cone-lab-v33.96-single.html` 直接在浏览器打开。
 
 ---
 
@@ -86,22 +86,7 @@ cone-lab/
 node tests/runall.js
 ```
 
-预期输出：
-
-```
-PASS  accept.js        四项需求验收           PASS 42   FAIL 0
-PASS  edge.js          边界/退化/性能         ALL EDGE CASES OK
-PASS  regions.js       分区数=几何分区数       ALL OK
-PASS  curves.js        相贯线几何精度         ALL OK
-PASS  cellgeo.js       分块裁剪互斥完备       ALL OK
-PASS  cylpick.js       相贯体裁切点选         PASS 9   FAIL 0
-PASS  tintpick.js      贯体变实+点选遮挡       PASS 8   FAIL 0
-PASS  eventflow.js     真实DOM事件流点选      PASS 10  FAIL 0
-PASS  verify.js        独立 harness #1
-PASS  test3/regions.js 独立 harness #2
-
-全部 10 套件通过
-```
+全部通过时，末行显示 `全部 41 套件通过`。
 
 测试设计上刻意做了**交叉验证**：`regions.js` 与 `test3/regions.js` 是两套完全独立的实现（不同作者、不同算法），避免「自己写的测试迁就自己的实现」。
 
@@ -144,7 +129,7 @@ python tests/verify_geom.py
 
 ## 版本
 
-当前 **v33.80**。主要里程碑：
+当前 **v33.96**。主要里程碑：
 
 | 版本 | 要点 |
 |---|---|

@@ -35,7 +35,7 @@
    union-find, region counting and key formatting below are all ours.
 
    Run:
-     "C:/Users/Lenovo/.workbuddy-ai/binaries/node/versions/22.22.2-6/node.exe" test3/regions.js
+     node tests/test3/regions.js
      add  --verbose   for signature census + component dumps
    Deterministic: fixed lattice + fixed-seed LCG jitter. No Math.random.
    ============================================================================ */
@@ -46,7 +46,7 @@ const fs = require("fs");
 const crypto = require("crypto");
 const { boot } = require("../boot");
 
-const ROOT = path.resolve(__dirname, "..");
+const ROOT = path.resolve(__dirname, "../..");
 /* REGIONS_HTML lets test3/selftest.js point the suite at a mutated copy of the
    app.  Normal runs use the real app; the override never modifies it. */
 const APP = process.env.REGIONS_HTML

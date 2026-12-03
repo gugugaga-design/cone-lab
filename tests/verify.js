@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * test/verify.js —— 对 p1.html 的 4 条关键行为做**独立**验证。
+ * tests/verify.js —— 对 p1.html 的 4 条关键行为做**独立**验证。
  *
- *   node test/verify.js            # 跑 A/B/C/D，打印 PASS/FAIL + 实测数字
- *   node test/verify.js --only B   # 只跑某一项
- *   node test/verify.js --verbose  # 同时打印 app 自己的 console 输出
+ *   node tests/verify.js            # 跑 A/B/C/D，打印 PASS/FAIL + 实测数字
+ *   node tests/verify.js --only B   # 只跑某一项
+ *   node tests/verify.js --verbose  # 同时打印 app 自己的 console 输出
  *
  * 原则：
  *   · 只通过 harness.boot() 拿 __APP 的读写代理 + 假 DOM；

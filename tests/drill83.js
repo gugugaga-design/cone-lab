@@ -38,7 +38,7 @@ function test(name, fn) {
 function near(a, b, tol, msg) {
   assert(Math.abs(a - b) <= tol, (msg || "") + " " + a + " 与 " + b + " 差 " + Math.abs(a - b) + " > " + tol);
 }
-const AREA32 = r => 16 * r * r * Math.sin(2 * Math.PI / 32);
+const AREA64 = r => 32 * r * r * Math.sin(2 * Math.PI / 64);
 const vol = () => R("csgVolume(S.solid)");
 const at = p => R("csgContainsPoint(S.solid, new CL_T.Vector3(" + p.join(",") + "))");
 const att = i => R("JSON.stringify(S.features[" + i + "].att || null)");
@@ -72,7 +72,7 @@ test("端面打孔：存的是面引用（不是裸世界坐标），打孔瞬�
   const a = JSON.parse(att(1));
   assert(a && a.k === "cap", "应挂到端面：" + att(1));
   assert.strictEqual(a.side, 1, "应是拉伸终点那侧（局部 z1）");
-  near(v0 - vol(), AREA32(3) * 5, 0.3, "5mm 盲孔去掉体积");
+  near(v0 - vol(), AREA64(3) * 5, 0.3, "5mm 盲孔去掉体积");
   assert(!at([0, -8, 0]), "孔内应为空");
   assert(at([0, -4.5, 0]), "孔底外应仍是材料");
 });
@@ -84,7 +84,7 @@ test("端面打孔：改厚度 10→20，孔跟着端面搬到 y=-20（旧位置
   assert(!at([0, -19.6, 0]), "新端面附近应已空（孔跟过来了）");
   assert(at([0, -15, 0]), "旧孔位（y=-15）不能留孔洞：应为材料");
   assert(at([0, -20.4, 0]) === false, "新端面外仍是空气");
-  near(vol(), 16000 * 2 - AREA32(3) * 5, 2, "总体积");
+  near(vol(), 16000 * 2 - AREA64(3) * 5, 2, "总体积");
 });
 
 test("端面打孔：厚度改到比孔还浅（3 < 5）→ 自然贯穿", () => {
@@ -93,7 +93,7 @@ test("端面打孔：厚度改到比孔还浅（3 < 5）→ 自然贯穿", () =>
   thick(3);
   assert(!at([2, -1.5, 0]), "厚度只剩 3 时应贯穿");
   assert(at([2, -3.4, 0]) === false, "板外还是空气");
-  near(vol(), 16000 * 3 / 10 - AREA32(3) * 3, 1.5, "贯穿后体积");
+  near(vol(), 16000 * 3 / 10 - AREA64(3) * 3, 1.5, "贯穿后体积");
 });
 
 test("端面打孔：草图整体平移 +10mm，孔跟着剖面中心一起走", () => {
@@ -115,7 +115,7 @@ test("侧壁打孔：存的是「草图实体 + 段号 + 段内比例」，而�
   assert.strictEqual(a.eid, R("S.entities[0].id"), "应记住草图实体 id");
   near(a.s, 0.5, 1e-6, "段内比例（-20..20 中点）");
   near(a.tz, 0.5, 1e-6, "厚度中点");
-  near(v0 - vol(), AREA32(3) * 8, 0.4, "8mm 盲孔去掉体积");
+  near(v0 - vol(), AREA64(3) * 8, 0.4, "8mm 盲孔去掉体积");
   assert(!at([16, -5, 0]), "壁内 4mm 应为空");
   assert(!at([12.1, -5, 0]), "8mm 深（x=12.1）刚到孔底，仍是空");
   assert(at([11.5, -5, 0]), "孔底外应是材料");
@@ -210,7 +210,7 @@ test("通孔 + 改厚度：通孔长度每次按当前实体重算（不会被�
   thick(30);
   assert(!at([0, -25, 0]), "30 厚时应贯穿到 y=-25");
   assert(!at([0, -29.5, 0]), "一直到新底面都应空");
-  near(vol(), 16000 * 3 - AREA32(3) * 30, 2, "通孔去掉体积");
+  near(vol(), 16000 * 3 - AREA64(3) * 30, 2, "通孔去掉体积");
 });
 
 test("多个孔各挂各的面：一个在端面、一个在侧壁，改草图后互不串位", () => {

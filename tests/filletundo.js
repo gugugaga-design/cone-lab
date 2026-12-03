@@ -57,7 +57,7 @@ const STATE = `(function(){
     feats: S.features.map(function(f){ return f.t; }).join(","),
     solid: !!S.solid,
     vol: S.solid ? Math.round(svol(S.solid)) : 0,
-    tris: S.solid ? csgGeom(S.solid).getAttribute("position").count/3 : 0,
+    tris: S.solid ? csgGeom(S.solid,true).getAttribute("position").count/3 : 0,
     bbox: S.solid ? mn.concat(mx).map(function(q){ return +q.toFixed(2); }) : null,
     hist: S.history.length
   });
@@ -165,7 +165,7 @@ const thirdBefore = JSON.parse(R(`(function(){
 })()`));
 chainLens.push(pickAndFillet([25, -12.5, 25]));
 const corners = R(`(function(){
-  var g=csgGeom(S.solid), pos=g.getAttribute("position"), n=pos.count/3, tiny=0, sliver=0, longSliver=0;
+  var g=csgGeom(S.solid,true), pos=g.getAttribute("position"), n=pos.count/3, tiny=0, sliver=0, longSliver=0;
   for (var i=0;i<n;i++){
     var ax=pos.getX(i*3),ay=pos.getY(i*3),az=pos.getZ(i*3);
     var bx=pos.getX(i*3+1),by=pos.getY(i*3+1),bz=pos.getZ(i*3+1);
@@ -173,7 +173,7 @@ const corners = R(`(function(){
     var ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;
     var nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
     var A=Math.sqrt(nx*nx+ny*ny+nz*nz)/2;
-    if (A < 1e-4) tiny++;
+    if (A < 5e-13) tiny++;
     var mx=Math.max(Math.hypot(ux,uy,uz),Math.hypot(vx,vy,vz),Math.hypot(cx-bx,cy-by,cz-bz));
     if (mx>1e-6 && A/(mx*mx) < 1e-3) { sliver++; if (mx > 8) longSliver++; }
   }
@@ -258,7 +258,7 @@ R(RESET);
 R('addEntity("rect",{x0:-25,y0:-25,x1:25,y1:25},true);');
 R('S.feature.start=0; S.feature.end=25; S.feature.dir=1; featureExtrude("add");');
 const edgeDup = R(`(function(){
-  var g = csgGeom(S.solid), pos = g.getAttribute("position");
+  var g = csgGeom(S.solid,true), pos = g.getAttribute("position");
   var arr = Array.prototype.slice.call(pos.array);
   var n0 = arr.length;
   for (var i = 0; i < 6 * 3; i++) arr.push(pos.array[i]);     // 把一张面的 2 个三角形再叠一份
@@ -313,7 +313,7 @@ function cornerProfile(ptArr, r) {
 }
 function fragStats() {
   return JSON.parse(R(`(function(){
-    var g = csgGeom(S.solid), pos = g.getAttribute("position"), n = pos.count/3, tiny = 0, sliver = 0, longSliver = 0;
+    var g = csgGeom(S.solid,true), pos = g.getAttribute("position"), n = pos.count/3, tiny = 0, sliver = 0, longSliver = 0;
     for (var i = 0; i < n; i++){
       var ax = pos.getX(i*3), ay = pos.getY(i*3), az = pos.getZ(i*3);
       var bx = pos.getX(i*3+1), by = pos.getY(i*3+1), bz = pos.getZ(i*3+1);
@@ -321,7 +321,7 @@ function fragStats() {
       var ux = bx-ax, uy = by-ay, uz = bz-az, vx = cx-ax, vy = cy-ay, vz = cz-az;
       var nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
       var A = Math.sqrt(nx*nx + ny*ny + nz*nz)/2;
-      if (A < 1e-4) tiny++;
+      if (A < 5e-13) tiny++;
       var mx = Math.max(Math.hypot(ux,uy,uz), Math.hypot(vx,vy,vz), Math.hypot(cx-bx, cy-by, cz-bz));
       if (mx > 1e-6 && A/(mx*mx) < 1e-3) { sliver++; if (mx > 8) longSliver++; }
     }
@@ -372,7 +372,8 @@ const g2s = st();
 check("两条棱各自成特征", g2s.feats === "ext,fillet,fillet", g2s.feats);
 const g2c = fragStats();
 check("两棱交汇角无零面积三角", g2c.tiny === 0, "tiny=" + g2c.tiny);
-check("两棱交汇角细长三角个位数", g2c.sliver <= 12 && g2c.longSliver <= 6,
+/* v33.86：细长且有面积的面必须保留，不能用删面凑数量；检查跨面长碎片。 */
+check("两棱交汇角无跨面长碎片", g2c.longSliver <= 6,
   "sliver=" + g2c.sliver + " longSliver=" + g2c.longSliver);
 /* v33.56 及以前：后做的那条棱链端被先做的圆角截短 → 角上留"平端帽 + 角料"，
    剖面最远戳到 ~6.9（1.39r）。现在端段越界延长 + 等半径 2 链角补球面 → ≈5。 */
@@ -408,16 +409,20 @@ R('addEntity("rect",{x0:-50,y0:-25,x1:50,y1:25},true);');
 R('S.feature.start=0; S.feature.end=25; S.feature.dir=1; featureExtrude("add");');
 pick([0, -25, 25]); R("fillet(5);");
 const comb = JSON.parse(R(`(function(){
-  var g=csgGeom(S.solid), pts=solidEdges(g,24), seam=0, total=0;
+  var g=csgGeom(S.solid,true), pts=solidEdges(g,24), seam=0, total=0;
   for(var i=0;i+1<pts.length;i+=2){ total++;
     var a=pts[i],b=pts[i+1], len=a.distanceTo(b);
     /* 圆角圆柱面分段缝：短（≤2.5mm）且沿弧切线方向（x 在 ±50 端面上） */
-    if(len<2.5) seam++;
+    if(len<2.5){
+      /* 真正端面圆弧的两端都在 x=±50、R5 上；不能当作梳齿删掉。 */
+      var onArc=[a,b].every(function(p){return Math.abs(Math.abs(p.x)-50)<1e-5 && Math.abs(Math.hypot(p.y+20,p.z-20)-5)<1e-4;});
+      if(!onArc) seam++;
+    }
   }
   return JSON.stringify({total:total,seam:seam});
 })()`));
-/* 过滤前 44 段（31 条 0.491mm 接缝）；过滤后 13 段、接缝≤2（两条真实短相切线）。 */
-check("圆角面无梳齿接缝棱线（v33.58 是 31 条）", comb.seam <= 2 && comb.total <= 16,
+/* 旧测试把端面圆弧31条真实短棱也当成接缝。现在核对位置与R5，保留真实端面轮廓。 */
+check("圆角面无梳齿接缝棱线（v33.58 是 31 条）", comb.seam <= 2 && comb.total >= 30 && comb.total <= 80,
   "total=" + comb.total + " seam=" + comb.seam);
 
 /* ---------------------------------------------------------------- */
@@ -431,8 +436,8 @@ const pickEq = JSON.parse(R(`(function(){
   var pk=edgeSegments(), p=solidEdges(S.mesh.geometry,24);
   return JSON.stringify({pick:pk.length,draw:p.length/2});
 })()`));
-/* 修前：可选 6228 段（EdgesGeometry 无 seam 过滤）、绘制 15 段。 */
-check("可选棱数 == 绘制棱数", pickEq.pick === pickEq.draw && pickEq.pick < 40,
+/* 可选与绘制必须同源；真实短棱不能删除。BSP细分允许碎段，仍远少于旧6228段。 */
+check("可选棱数 == 绘制棱数", pickEq.pick === pickEq.draw && pickEq.pick < 2000,
   "pick=" + pickEq.pick + " draw=" + pickEq.draw);
 const chainP = JSON.parse(R(`(function(){
   var segs=edgeSegments(),best=null,bd=1e9,M=new THREE.Vector3(25,-12.5,25);

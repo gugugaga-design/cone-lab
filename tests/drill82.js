@@ -36,7 +36,7 @@ function test(name, fn) {
 function near(a, b, tol, msg) {
   assert(Math.abs(a - b) <= tol, (msg || "") + " " + a + " 与 " + b + " 差 " + Math.abs(a - b) + " > " + tol);
 }
-const AREA32 = r => 16 * r * r * Math.sin(2 * Math.PI / 32);
+const AREA64 = r => 32 * r * r * Math.sin(2 * Math.PI / 64);
 function vol() { return R("csgVolume(S.solid)"); }
 function solidAt(p) { return R("csgContainsPoint(S.solid, new CL_T.Vector3(" + p[0] + "," + p[1] + "," + p[2] + "))"); }
 function world(plId, x, y, z) {
@@ -62,7 +62,7 @@ test("通孔：Φ6 深度超板厚 → 贯穿（旧版任何深度都只钻 2mm�
   const v0 = vol();
   near(v0, 16000, 1, "板体积");
   assert.strictEqual(api.hole({ x: 0, y: 0, d: 6, depth: 12 }), true);
-  near(v0 - vol(), AREA32(3) * 10, 0.5, "贯穿孔去掉体积");
+  near(v0 - vol(), AREA64(3) * 10, 0.5, "贯穿孔去掉体积");
   /* 孔心整根轴都是空的；孔外 r=3.4 在 5mm 深处仍是料 */
   for (const z of [1.5, 5, 8.5]) assert(!solidAt(world("front", 0, 0, z)), "z=" + z + " 应已钻空");
   assert(solidAt(world("front", 3.4, 0, 5)), "孔壁外应仍是材料");
@@ -72,7 +72,7 @@ test("盲孔：深度 4 就是 4mm（旧版多钻 1mm / 或恒为 2mm）", () =>
   reset(); box(40, 40, 10);
   const v0 = vol();
   assert(api.hole({ x: 0, y: 0, d: 6, depth: 4 }));
-  near(v0 - vol(), AREA32(3) * 4, 0.3, "4mm 盲孔去掉体积");
+  near(v0 - vol(), AREA64(3) * 4, 0.3, "4mm 盲孔去掉体积");
   assert(!solidAt(world("front", 0, 0, 3.6)), "3.6mm 深应为空");
   assert(solidAt(world("front", 0, 0, 4.6)), "4.6mm 深应仍是材料");
   /* 同一块料上换深度，结果必须不同（旧版恒等于 2mm） */
@@ -82,8 +82,8 @@ test("盲孔：深度 4 就是 4mm（旧版多钻 1mm / 或恒为 2mm）", () =>
   reset(); box(40, 40, 10);
   const b = vol(); api.hole({ x: 0, y: 0, d: 6, depth: 8 });
   const cut8 = b - vol();
-  near(cut2, AREA32(3) * 2, 0.3, "2mm");
-  near(cut8, AREA32(3) * 8, 0.4, "8mm");
+  near(cut2, AREA64(3) * 2, 0.3, "2mm");
+  near(cut8, AREA64(3) * 8, 0.4, "8mm");
 });
 
 test("拾取面基准面（材料在 -n）：深度 4 = 4mm，不是 5mm", () => {
@@ -92,7 +92,7 @@ test("拾取面基准面（材料在 -n）：深度 4 = 4mm，不是 5mm", () =>
     + ' S.planeId="fz";');
   const v0 = vol();
   assert(api.hole({ x: 0, y: 0, d: 6, depth: 4 }));
-  near(v0 - vol(), AREA32(3) * 4, 0.3, "面基准面盲孔");
+  near(v0 - vol(), AREA64(3) * 4, 0.3, "面基准面盲孔");
   /* 面在 y=-10、法向 -Y（材料在 y∈[-10,0]）→ 孔从 y=-10 往 +Y 钻 4mm，孔底 y=-6 */
   assert(!solidAt([0, -6.4, 0]), "y=-6.4（3.6mm 深）应为空");
   assert(solidAt([0, -5.4, 0]), "y=-5.4（4.6mm 深）应仍是材料");
@@ -102,7 +102,7 @@ test("通孔勾选：深度参数被忽略，直接钻穿", () => {
   reset(); box(40, 40, 10);
   const v0 = vol();
   assert(api.hole({ x: 0, y: 0, d: 6, depth: 3, through: true }));
-  near(v0 - vol(), AREA32(3) * 10, 0.5, "通孔（深度 3 被忽略）");
+  near(v0 - vol(), AREA64(3) * 10, 0.5, "通孔（深度 3 被忽略）");
   R('S.features.pop(); rebuildFeatures();');       // 撤掉这颗孔，下面用别的类型
 });
 
@@ -110,7 +110,7 @@ test("沉孔：Φ6 通孔 + Φ10 沉孔深 3（旧版去掉 156 vs 期望 431）
   reset(); box(40, 40, 10);
   const v0 = vol();
   assert(api.hole({ x: 0, y: 0, d: 6, through: true, type: "counterbore", cbD: 10, cbDepth: 3 }));
-  near(v0 - vol(), AREA32(3) * 10 + (AREA32(5) - AREA32(3)) * 3, 0.8, "沉孔总体积");
+  near(v0 - vol(), AREA64(3) * 10 + (AREA64(5) - AREA64(3)) * 3, 0.8, "沉孔总体积");
   assert(!solidAt(world("front", 4, 0, 2)), "沉孔内 r=4 @2mm 应为空");
   assert(solidAt(world("front", 4, 0, 5)), "沉孔底下面 r=4 @5mm 应仍是材料");
 });
@@ -120,7 +120,7 @@ test("沉头孔：90° 沉头，锥深按角度解析，口部比孔径宽", () 
   const v0 = vol();
   assert(api.hole({ x: 0, y: 0, d: 6, through: true, type: "countersink", cbD: 10, csAngle: 90 }));
   const cut = v0 - vol();
-  assert(cut > AREA32(3) * 10 + 10, "沉头应比通孔多切一圈，实测 " + cut.toFixed(2));
+  assert(cut > AREA64(3) * 10 + 10, "沉头应比通孔多切一圈，实测 " + cut.toFixed(2));
   /* 锥面半径 R(z) = 3 + (2 - z)，z 是钻进深度：z=0.5 → 4.5；z=1.5 → 3.5 */
   assert(!solidAt(world("front", 4, 0, 0.5)), "0.5mm 深处 r=4 已在锥内（应为空）");
   assert(solidAt(world("front", 4, 0, 1.5)), "1.5mm 深处 r=4 已是材料（锥半径只剩 3.5）");
@@ -185,7 +185,7 @@ test("点选打孔：屏幕点中表面 → 卡片打开 + 孔轴指向材料内
   assert.strictEqual(R("drillCommit()"), true, "提交应成功");
   const ft = R('JSON.stringify(S.features.map(function(f){return f.t;}))');
   assert(ft.indexOf('"hole"') >= 0, "应生成 hole 特征：" + ft);
-  near(v0 - vol(), AREA32(4) * 10, 0.6, "Φ8 贯穿孔体积");
+  near(v0 - vol(), AREA64(4) * 10, 0.6, "Φ8 贯穿孔体积");
   const n = R('JSON.stringify(S.features[S.features.length-1].pl.n)');
   assert(n === "[0,1,0]", "孔轴应指向材料内(+Y)，实测 " + n);
   assert.strictEqual(api.drill().pending, false, "提交后待打孔位清空");

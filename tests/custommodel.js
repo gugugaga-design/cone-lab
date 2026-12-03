@@ -855,12 +855,14 @@ check("点选模式按实体分组烘（每块实体一组）",
   nPickBake && (nPickBake.t + " 面, g=" + (nPickBake.g ? nPickBake.g.length : "none")));
 Q("window.__nPickBake80=" + JSON.stringify(nPickBake) + ";");
 const nPickWater = JSON.parse(Q(`(function(){
-  var d=window.__nPickBake80, m={}, open=0, kk;
+  var d=window.__nPickBake80, m={}, open=0, kk, volumes={};
   function key(x,y,z){ return Math.round(x*1000)+","+Math.round(y*1000)+","+Math.round(z*1000); }
   for(var i=0;i<d.p.length;i+=9){
     var v=[[d.p[i]+d.c[0],d.p[i+1]+d.c[1],d.p[i+2]+d.c[2]],
            [d.p[i+3]+d.c[0],d.p[i+4]+d.c[1],d.p[i+5]+d.c[2]],
            [d.p[i+6]+d.c[0],d.p[i+7]+d.c[1],d.p[i+8]+d.c[2]]];
+    var gid=d.g[i/9], a0=v[0], b0=v[1], c0=v[2];
+    volumes[gid]=(volumes[gid]||0)+(a0[0]*(b0[1]*c0[2]-b0[2]*c0[1])+a0[1]*(b0[2]*c0[0]-b0[0]*c0[2])+a0[2]*(b0[0]*c0[1]-b0[1]*c0[0]))/6;
     for(var k=0;k<3;k++){
       var a=key(v[k][0],v[k][1],v[k][2]), b=key(v[(k+1)%3][0],v[(k+1)%3][1],v[(k+1)%3][2]);
       if(a===b) continue;
@@ -869,11 +871,12 @@ const nPickWater = JSON.parse(Q(`(function(){
   }
   for(kk in m) if(m[kk]===1) open++;
   var gs={}; (d.g||[]).forEach(function(g){ gs[g]=(gs[g]||0)+1; });
-  return JSON.stringify({open:open, groups:Object.keys(gs).length, sizes:Object.keys(gs).map(function(k){return gs[k];})});
+  return JSON.stringify({open:open, volumes:Object.keys(volumes).map(function(k){return volumes[k];}), groups:Object.keys(gs).length, sizes:Object.keys(gs).map(function(k){return gs[k];})});
 })()`));
 check("点选模式烘出来的是闭合实体（没有开口边）", nPickWater.open === 0, JSON.stringify(nPickWater));
+/* v33.94：相邻保留半区的内部封盖已移除；验证两块原实体及各自体积，不固定细分三角面数。 */
 check("重叠的两块各成一个实体组（不再被混成一片三角汤）",
-  nPickWater.groups === 4 && nPickWater.sizes.every(function(v){ return v === 20; }), JSON.stringify(nPickWater));
+  nPickWater.groups === 2 && nPickWater.volumes.every(function(v){ return Math.abs(v-64000)<1e-6; }), JSON.stringify(nPickWater));
 /* 已放置的自建模型也算画面里显示成实体的东西 */
 Q("applyShape('cone'); cmClearPlaced(); parts.length=0; faces.length=0; cyls.length=0; refresh();");
 const nPlaced = JSON.parse(Q(`(function(){

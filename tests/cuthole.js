@@ -4,7 +4,7 @@
    —— 然后："这个孔上面完全就是糊的呀？全是噪点呀！"
    根因：烘焙时靠 cmShaderDiscard 逐点采样 + 二分细分近似孔口，一层细分太粗 → 孔被碎片盖住；
         细不下去时又沿孔口切出几千条碎片 → 孔口一圈毛刺。
-   现在纯圆柱孔走解析裁剪（cmCylAnalytic / cmCutByPlanes），孔口是精确 32 边形。
+   现在纯圆柱孔走解析裁剪（cmCylAnalytic / cmCutByPlanes），孔口按0.01mm弦高自适应，至少64边。
    运行: node tests/cuthole.js */
 "use strict";
 const { boot } = require("./boot");
@@ -68,7 +68,7 @@ var s1 = holeStats([{ x: 0, y: 0, z: 1, r: 7 }]);
 check("烘焙能出数据", s1 && s1.tris > 100, "tris=" + (s1 && s1.tris));
 check("孔内没有残留三角面（旧版整片盖住）", s1.holes[0].in === 0, "孔内 " + s1.holes[0].in + " 面 / " + s1.holes[0].area.toFixed(1) + "mm²");
 check("孔口确实被挖开（最近的面贴在 r=7 上）", s1.holes[0].minR > 6.7 && s1.holes[0].minR < 7.6, "最近三角面心 r=" + s1.holes[0].minR.toFixed(2));
-check("面数远低于存盘上限（旧细分法 ~4900）", s1.tris < 3200, "tris=" + s1.tris);
+check("高精度单孔面数低于60000保存上限的十分之一", s1.tris < R("CUSTOM_MAX_TRIS")/10, "tris=" + s1.tris);
 
 /* ---------------- 2. 长方体 + 中心小孔（整个落在一个大三角形里） ---------------- */
 section("长方体端面中心 Φ6 孔（孔比三角形小）");
@@ -97,7 +97,7 @@ setup("frustum", { r: 22, rt: 12, h: 34 }, [{ type: "frontal", r: 7, z: 20 }, { 
 var s3 = holeStats([{ x: 0, y: 0, z: 1, r: 7 }, { y: 0, z: 0, x: 1, r: 6 }]);
 check("孔1 内没有残留", s3.holes[0].in === 0, "孔内 " + s3.holes[0].in + " 面 / " + s3.holes[0].area.toFixed(1) + "mm²");
 check("孔2 内没有残留", s3.holes[1].in === 0, "孔内 " + s3.holes[1].in + " 面 / " + s3.holes[1].area.toFixed(1) + "mm²");
-check("面数不爆", s3.tris < 8000, "tris=" + s3.tris);
+check("高精度双孔面数低于60000保存上限的六分之一", s3.tris < R("CUSTOM_MAX_TRIS")/6, "tris=" + s3.tris);
 
 /* ---------------- 4. 存成自建模型：孔要跟着进库、放回场景还是孔 ---------------- */
 section("存为自建 → 放回场景");
